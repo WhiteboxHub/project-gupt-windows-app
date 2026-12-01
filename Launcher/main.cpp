@@ -176,8 +176,6 @@ static std::atomic<uint32_t> g_HostMonitorCount{1};
 static gupt::core::network::TcpServer* g_ActiveLanServer = nullptr;
 static std::string g_CurrentSessionId = "";
 static std::string g_HostSecret = "";
-static std::string g_PairingPin = "";
-static std::string g_ClientPin = "";
 static std::string g_HostIp = "";
 static bool g_LaunchAsHost = false;
 static int g_Launched = 0;
@@ -1247,10 +1245,9 @@ static void RunHostMode() {
     std::string json = HttpGet("/register");
     g_CurrentSessionId = ExtractJsonField(json, "sessionId");
     g_HostSecret = ExtractJsonField(json, "hostSecret");
-    g_PairingPin = ExtractJsonField(json, "pairingPin");
     if (g_CurrentSessionId.empty()) g_CurrentSessionId = "ERROR";
 
-    if(g_CurrentSessionId == "ERROR" || g_CurrentSessionId.empty() || g_HostSecret.empty()){
+    if(g_CurrentSessionId == "ERROR" || g_CurrentSessionId.empty()){
         MessageBoxA(NULL, "Could not reach Cloud Relay. Check Internet connection.", "Gupt", MB_ICONERROR);
         return;
     }
@@ -1262,7 +1259,9 @@ static void RunHostMode() {
 
     std::string rPath = "/relay?role=host&session=" + g_CurrentSessionId;
     if (g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort == 443)) {
-        SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
+        if (!g_HostSecret.empty()) {
+            SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
+        }
     }
 
     // Watchdog for idle/stalled relay socket
@@ -1295,7 +1294,9 @@ static void RunHostMode() {
                 g_HostApprovalPending = false;
                 g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort == 443);
                 if(!g_Relay.connected) { Sleep(500); continue; }
-                SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
+                if (!g_HostSecret.empty()) {
+                    SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
+                }
                 g_HostLastRecvTick = GetTickCount64();
             }
             auto d = g_Relay.Recv(); if(d.empty()){ continue; }
@@ -1509,7 +1510,7 @@ static void RunHostMode() {
     }).detach();
 
     if (!g_Headless) {
-        std::string hostMsg = "Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId + "\nPairing PIN: " + g_PairingPin + "\n\nKeep this window open while sharing. Click OK to stop hosting.";
+        std::string hostMsg = "Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId + "\n\nKeep this window open while sharing. Click OK to stop hosting.";
         MessageBoxA(NULL, hostMsg.c_str(), "Gupt", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     }
     g_HostUiHwnd = NULL;
@@ -1877,7 +1878,6 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if(g_Relay.Open(g_SignalingHost, g_SignalingPort, rp, g_SignalingPort==443)){
                         g_UsingRelay = true;
                         g_CryptoSession.InitializeLocalKeyPair();
-                        SendRelayAuth("client", session, g_ClientPin);
                         SetWindowTextA(hWnd, "Gupt - Waiting for host approval...");
                         auto req = MakeConnectRequest();
                         g_Relay.Send(req.data(), (uint32_t)req.size());
@@ -2374,16 +2374,6 @@ int WINAPI WinMain(HINSTANCE h, HINSTANCE, LPSTR, int) {
             g_LaunchAsHost = false;
             g_Launched = 1;
             g_HostIp = __argv[++i];
-        } else if (arg == "--pin" && i + 1 < __argc) {
-            g_ClientPin = __argv[++i];
-        }
-    }
-    // Support SESSION_ID:PIN format in g_HostIp when entered in UI or CLI
-    {
-        size_t colon = g_HostIp.find(':');
-        if (colon != std::string::npos && g_ClientPin.empty()) {
-            g_ClientPin = g_HostIp.substr(colon + 1);
-            g_HostIp = g_HostIp.substr(0, colon);
         }
     }
 

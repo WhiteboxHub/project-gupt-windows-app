@@ -57,15 +57,15 @@ async function run() {
   try {
     origLog("[TEST] Running Relay Authentication & Security integration tests...");
 
-    // 1. Register returns sessionId, hostSecret, pairingPin
+    // 1. Register returns sessionId and hostSecret (no pairingPin required)
     const reg = await httpGetJson(baseUrl, "/register");
     assert.strictEqual(reg.status, 200);
-    const { sessionId, hostSecret, pairingPin, expiresInMs } = reg.json;
+    const { sessionId, hostSecret, expiresInMs } = reg.json;
     assert.match(sessionId, /^[0-9a-f]{8}$/);
     assert.match(hostSecret, /^[0-9a-f]{64}$/);
-    assert.match(pairingPin, /^\d{6}$/);
+    assert.strictEqual(reg.json.pairingPin, undefined);
     assert.ok(expiresInMs > 0);
-    origLog("  -> /register generates 8-char sessionId, 256-bit hostSecret, 6-digit PIN: PASSED");
+    origLog("  -> /register generates 8-char sessionId and 256-bit hostSecret (no PIN): PASSED");
 
     // 2. Unknown session is rejected
     const wsUnknown = await connectWs(`${wsBase}/relay?role=host&session=deadbeef`);
@@ -101,17 +101,12 @@ async function run() {
     assert.strictEqual(wsHost.readyState, WebSocket.OPEN);
     origLog("  -> Unauthorized peer cannot replace authenticated Host: PASSED");
 
-    // 6. Invalid Controller PIN is rejected and cannot replace valid Controller
-    const wsBadClient = await connectWs(`${wsBase}/relay?role=client&session=${sessionId}`);
-    wsBadClient.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId, pin: "000000" }));
-    const closeBadClient = await waitForClose(wsBadClient);
-    assert.strictEqual(closeBadClient.code, 1008);
-
+    // 6. Controller authenticates with sessionId (no PIN required)
     const wsClient = await connectWs(`${wsBase}/relay?role=client&session=${sessionId}`);
-    wsClient.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId, pin: pairingPin }));
+    wsClient.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId }));
     const clientAuthAck = await waitForMessage(wsClient);
     assert.strictEqual(JSON.parse(clientAuthAck.data.toString()).type, "relay_auth_ok");
-    origLog("  -> Valid Host & Controller authenticate & invalid PIN rejected: PASSED");
+    origLog("  -> Valid Host & Controller authenticate with sessionId only: PASSED");
 
     // 7. Binary forwarding works after both authenticate
     const testFrame = Buffer.from([19, 4, 0, 0, 0, 1, 2, 3, 4]);
@@ -122,15 +117,15 @@ async function run() {
     assert.deepStrictEqual(Buffer.from(forwarded.data), testFrame);
     origLog("  -> Binary forwarding works after mutual auth: PASSED");
 
-    // 8. Repeated invalid attempts trigger rate-limit lockout
+    // 8. Repeated invalid Host auth attempts trigger rate-limit lockout
     const reg2 = await httpGetJson(baseUrl, "/register");
     const s2 = reg2.json.sessionId;
     for (let i = 0; i < 5; i++) {
-      const w = await connectWs(`${wsBase}/relay?role=client&session=${s2}`);
-      w.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId: s2, pin: "111111" }));
+      const w = await connectWs(`${wsBase}/relay?role=host&session=${s2}`);
+      w.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: s2, hostSecret: "bad_secret" }));
       await waitForClose(w);
     }
-    const wsLocked = await connectWs(`${wsBase}/relay?role=client&session=${s2}`);
+    const wsLocked = await connectWs(`${wsBase}/relay?role=host&session=${s2}`);
     const closeLocked = await waitForClose(wsLocked);
     assert.strictEqual(closeLocked.code, 1008);
     assert.match(closeLocked.reason, /Too many failed/);
@@ -154,8 +149,7 @@ async function run() {
     // 10. Secrets never appear in server logs
     const allLogs = loggedLines.join("\n");
     assert.strictEqual(allLogs.includes(hostSecret), false, "hostSecret leaked in logs!");
-    assert.strictEqual(allLogs.includes(pairingPin), false, "pairingPin leaked in logs!");
-    origLog("  -> No hostSecret or pairingPin leaked in server logs: PASSED");
+    origLog("  -> No hostSecret leaked in server logs: PASSED");
 
     wsHost.close();
     wsClient.close();

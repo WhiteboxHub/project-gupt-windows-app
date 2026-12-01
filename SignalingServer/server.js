@@ -81,13 +81,11 @@ const server = http.createServer((req, res) => {
         const hIp = clientIp;
         const sessionId = crypto.randomBytes(4).toString('hex');
         const hostSecret = crypto.randomBytes(32).toString('hex');
-        const pairingPin = String(crypto.randomInt(100000, 1000000));
         sessions.set(sessionId, {
             hostWs: null,
             clientWs: null,
             hostIp: hIp,
             hostSecret,
-            pairingPin,
             createdAt: now,
             expiresAt: now + SESSION_IDLE_TTL_MS,
             maxExpiresAt: now + SESSION_MAX_TTL_MS,
@@ -96,7 +94,7 @@ const server = http.createServer((req, res) => {
         });
         console.log(`[HTTP REGISTER] Session ID: ${sessionId}`);
         res.writeHead(200);
-        res.end(JSON.stringify({ sessionId, hostSecret, pairingPin, expiresInMs: SESSION_IDLE_TTL_MS }));
+        res.end(JSON.stringify({ sessionId, hostSecret, expiresInMs: SESSION_IDLE_TTL_MS }));
         return;
     }
 
@@ -587,7 +585,8 @@ relayWss.on('connection', (ws, req) => {
             if (role === 'host') {
                 authorized = safeEqual(authMsg.hostSecret, currentSession.hostSecret);
             } else {
-                authorized = safeEqual(authMsg.pin, currentSession.pairingPin);
+                // Controller only needs valid registered sessionId (Host UI handles Accept/Reject approval)
+                authorized = true;
             }
 
             if (!authorized) {

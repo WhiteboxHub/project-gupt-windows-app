@@ -91,8 +91,6 @@ const launcher = document.querySelector("#launcher");
 const viewer = document.querySelector("#viewer");
 const statusEl = document.querySelector("#status");
 const sessionInput = document.querySelector("#sessionInput");
-const pinGroup = document.querySelector("#pinGroup");
-const pinInput = document.querySelector("#pinInput");
 const connectBtn = document.querySelector("#connectBtn");
 const startHostBtn = document.querySelector("#startHostBtn");
 const clientModeBtn = document.querySelector("#clientMode");
@@ -107,7 +105,6 @@ let hostApproved = false;
 let hostApprovalPending = false;
 let relayAuthenticated = false;
 let activeHostSecret = "";
-let activePairingPin = "";
 let relay = null;
 let remoteWidth = 0;
 let remoteHeight = 0;
@@ -170,9 +167,8 @@ function setMode(nextMode) {
   hostModeBtn.classList.toggle("selected", mode === "host");
   connectBtn.hidden = mode !== "client";
   startHostBtn.hidden = mode !== "host";
-  if (pinGroup) pinGroup.hidden = mode !== "client";
   sessionInput.toggleAttribute("readonly", mode === "host");
-  statusEl.textContent = mode === "client" ? "Enter a Windows or Mac host session ID and PIN." : "Start host to generate a session ID and PIN.";
+  statusEl.textContent = mode === "client" ? "Enter a Windows or Mac host session ID." : "Start host to generate a session ID.";
 }
 
 function clearCanvas(message = "") {
@@ -196,13 +192,7 @@ function clearCanvas(message = "") {
 }
 
 async function startClient() {
-  let session = sessionInput.value.trim();
-  let pin = pinInput ? pinInput.value.trim() : "";
-  if (session.includes(":") && !pin) {
-    const parts = session.split(":");
-    session = parts[0].trim();
-    pin = parts.slice(1).join(":").trim();
-  }
+  const session = sessionInput.value.trim();
   if (!session) {
     statusEl.textContent = "Enter a session ID.";
     return;
@@ -212,7 +202,6 @@ async function startClient() {
   isSessionConnected = false;
   relayAuthenticated = false;
   activeSessionId = session;
-  activePairingPin = pin;
   reconnectAttempts = 0;
   lastFrameReceivedAt = 0;
   pendingFrames = [];
@@ -230,11 +219,10 @@ async function startHost() {
     if (!register.ok) {
       throw new Error(`Registration failed (${register.status})`);
     }
-    const { sessionId, hostSecret, pairingPin } = await register.json();
+    const { sessionId, hostSecret } = await register.json();
     sessionInput.value = sessionId;
     activeSessionId = sessionId;
     activeHostSecret = hostSecret || "";
-    activePairingPin = pairingPin || "";
     hostApproved = false;
     hostApprovalPending = false;
     relayAuthenticated = false;
@@ -261,7 +249,7 @@ async function startHost() {
       ? new OffscreenCanvas(1920, 1080)
       : document.createElement("canvas");
 
-    statusEl.textContent = `Session ID: ${sessionId} | PIN: ${activePairingPin}`;
+    statusEl.textContent = `Session ID: ${sessionId}`;
     connectRelay("host", sessionId);
   } catch (err) {
     console.error("Host Error:", err);
@@ -284,14 +272,14 @@ function connectRelay(role, session) {
 
   relay.addEventListener("open", () => {
     reconnectAttempts = 0;
-    const authPayload = role === "host"
-      ? { type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }
-      : { type: "relay_auth", role: "client", sessionId: session, pin: activePairingPin };
-    relay.send(JSON.stringify(authPayload));
-    if (role === "client") {
-      streamStatus.textContent = "Authenticating with relay...";
+    if (role === "host") {
+      if (activeHostSecret) {
+        relay.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
+      }
+      statusEl.textContent = `Hosting. Session ID: ${session}`;
     } else {
-      statusEl.textContent = `Session ID: ${session} | PIN: ${activePairingPin} (Authenticating...)`;
+      relay.send(encodeConnectRequest(session));
+      streamStatus.textContent = "Waiting for host approval...";
     }
   });
 
@@ -454,7 +442,7 @@ function resolveHostApproval(approved) {
     hostApproved = false;
     hostActive = false;
     relay?.send(encodeConnectResponse(false, "Rejected by host"));
-    statusMsg.textContent = `Connection rejected. Session ID: ${activeSessionId} | PIN: ${activePairingPin}`;
+    statusMsg.textContent = `Connection rejected. Session ID: ${activeSessionId}`;
   }
 }
 
@@ -467,7 +455,7 @@ function handleHostMessage(event) {
       const parsed = JSON.parse(event.data);
       if (parsed.type === "relay_auth_ok") {
         relayAuthenticated = true;
-        statusMsg.textContent = `Hosting. Session ID: ${activeSessionId} | PIN: ${activePairingPin} — Waiting for controller...`;
+        statusMsg.textContent = `Hosting. Session ID: ${activeSessionId} — Waiting for controller...`;
       }
     } catch (e) {}
     return;
@@ -493,7 +481,7 @@ function handleHostMessage(event) {
       hostApprovalPending = false;
       hostActive = false;
       if (hostApprovalModal) hostApprovalModal.hidden = true;
-      statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId} | PIN: ${activePairingPin}`;
+      statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId}`;
     } else if (!hostApproved) {
       // Strict authorization gate: reject MouseEvent, KeyboardEvent, ClipboardText before approval or after disconnect
       continue;
@@ -771,7 +759,6 @@ function disconnect() {
   // 4. Reset session state
   activeSessionId = "";
   activeHostSecret = "";
-  activePairingPin = "";
   sessionInput.value = "";
   lastFrameReceivedAt = 0;
   pendingFrames = [];
