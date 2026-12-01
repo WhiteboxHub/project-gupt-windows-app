@@ -1516,8 +1516,22 @@ static void RunHostMode() {
     }).detach();
 
     if (!g_Headless) {
-        std::string hostMsg = "Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId + "\n\nKeep this window open while sharing. Click OK to stop hosting.";
+        std::string hostMsg = "Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId + "\n\nClick OK to hide this window while hosting.";
         MessageBoxA(NULL, hostMsg.c_str(), "Gupt", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+    }
+    // Keep hosting until the controller disconnects (do not kill an active session when OK is clicked)
+    while (g_AppRunning.load() && g_SessionActive.load()) {
+        MSG uiMsg;
+        while (PeekMessageA(&uiMsg, NULL, 0, 0, PM_REMOVE)) {
+            if (uiMsg.message == WM_QUIT) break;
+            TranslateMessage(&uiMsg);
+            DispatchMessageA(&uiMsg);
+        }
+        Sleep(50);
+    }
+    if (g_Relay.connected) {
+        auto disc = shared::SerializeMessage(shared::MessageType::Disconnect, static_cast<uint8_t>(1));
+        g_Relay.Send(disc.data(), static_cast<uint32_t>(disc.size()));
     }
     g_HostUiHwnd = NULL;
     g_SessionActive = false;

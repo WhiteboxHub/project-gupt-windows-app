@@ -387,14 +387,14 @@ function handleClientMessage(event) {
         sendInput(encodeFrameAck(frameNumber));
       }
 
-      // Preserve strict FIFO frame sequence
-      if (pendingFrames.length > 25) {
+      // Preserve strict FIFO frame sequence with bounded queue to prevent latency buildup
+      if (pendingFrames.length > 4) {
         pendingFrames.shift();
       }
       pendingFrames.push(msg.payload);
       processFrames().catch(err => console.error("Render loop error:", err));
     } else if (msg.type === MessageType.Disconnect) {
-      disconnect();
+      disconnect("Host disconnected the session.");
     } else if (msg.type === MessageType.ClipboardText) {
       receiveClipboardText(msg.payload);
     }
@@ -731,7 +731,7 @@ function showViewer() {
   resizeCanvas();
 }
 
-function disconnect() {
+function disconnect(reason = "") {
   intentionalDisconnect = true;
   isSessionConnected = false;
   hostApproved = false;
@@ -774,8 +774,8 @@ function disconnect() {
   // 6. Close sidebar & hide freeze alerts
   if (sidebar) sidebar.classList.remove("open");
   if (freezeBanner) freezeBanner.hidden = true;
-  streamStatus.textContent = "Disconnected";
-  statusEl.textContent = "Ready to connect. Enter a new session ID.";
+  streamStatus.textContent = reason || "Disconnected";
+  statusEl.textContent = reason || "Ready to connect. Enter a new session ID.";
 
   // 7. Return to launcher view
   viewer.hidden = true;
@@ -1071,13 +1071,17 @@ setInterval(() => {
   }
 }, 1000);
 
-// Watchdog to immediately alert user if stream stalls
+// Watchdog to immediately alert user if stream stalls or host disconnects
 setInterval(() => {
   if (viewer.hidden || relay?.readyState !== WebSocket.OPEN || !isSessionConnected) {
     if (freezeBanner) freezeBanner.hidden = true;
     return;
   }
   const now = Date.now();
+  if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 15000) {
+    disconnect("Disconnected: Host stopped responding or ended the session.");
+    return;
+  }
   if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 3500) {
     const elapsedSec = Math.round((now - lastFrameReceivedAt) / 1000);
     if (freezeBanner) {
