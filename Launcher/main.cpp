@@ -1191,8 +1191,14 @@ static void HandleHostConnectRequest(
     std::function<void(const std::vector<uint8_t>&)> sendFn)
 {
     if (g_SessionActive.load() && g_HostApproved.load()) {
-        shared::ConnectResponse busy = {false, "Session already active"};
-        sendFn(shared::SerializeMessage(shared::MessageType::ConnectResponse, busy));
+        // Already approved for this session: allow seamless reconnect/refresh without re-prompting
+        if (isRelay) g_UsingRelay = true;
+        g_HostLastRecvTick = GetTickCount64();
+        shared::ConnectResponse ok = {true, "OK"};
+        sendFn(shared::SerializeMessage(shared::MessageType::ConnectResponse, ok));
+        g_ForceFullScan = true;
+        capturer.RequestKeyframe();
+        GuptLog("Host re-accepted active session %s on reconnect", g_CurrentSessionId.c_str());
         return;
     }
 
@@ -1409,13 +1415,13 @@ static void RunHostMode() {
                     approved = (choice == IDYES);
                 }
                 if (approved) {
-                    g_HostApproved = true;
-                    g_SessionActive = true;
                     if (pending.isRelay) g_UsingRelay = true;
                     g_HostLastRecvTick = GetTickCount64();
                     shared::ConnectResponse res = {true, "OK"};
                     pending.sendFn(shared::SerializeMessage(shared::MessageType::ConnectResponse, res));
                     pending.sendFn(MakeKeyExchangePacket());
+                    g_HostApproved = true;
+                    g_SessionActive = true;
                     g_ForceFullScan = true;
                     if (pending.capturer) pending.capturer->RequestKeyframe();
                     if (pending.isRelay) SendRelayP2PCandidateAsync();

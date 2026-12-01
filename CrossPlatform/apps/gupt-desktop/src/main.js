@@ -375,6 +375,9 @@ function handleClientMessage(event) {
       }
     } else if (msg.type === MessageType.FrameData) {
       isSessionConnected = true;
+      if (streamStatus.textContent !== "Connected") {
+        streamStatus.textContent = "Connected";
+      }
       lastFrameReceivedAt = Date.now();
       if (freezeBanner && !freezeBanner.hidden) freezeBanner.hidden = true;
 
