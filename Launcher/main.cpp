@@ -667,12 +667,18 @@ static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
             if (g_UsingRelay || g_UsingP2P) {
                 uint32_t sent = g_HostLastSentFrameNum.load();
                 uint32_t acked = g_HostLastAckedFrameNum.load();
-                uint32_t maxInFlight = g_UsingP2P ? 5 : 4;
+                uint32_t maxInFlight = g_UsingP2P ? 6 : 3;
                 uint64_t nowTick = GetTickCount64();
-                // Flow control: If peer supports ACKs (acked > 0) and has too many in flight, pace gently
-                // Cap throttle at 25ms to allow smooth playback without queuing or buffer bloat
-                if (acked > 0 && sent > acked + maxInFlight && (nowTick - g_HostLastFrameSendTick.load() < 25)) {
+                // Flow control: keep in-flight frames under Cloud Run's 128KB buffer (120ms safety valve prevents deadlock)
+                if (acked > 0 && sent >= acked + maxInFlight && (nowTick - g_HostLastFrameSendTick.load() < 120)) {
                     Sleep(2);
+                    continue;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_SendMtx);
+                if (g_FrameQueue.size() >= 2) {
+                    Sleep(4);
                     continue;
                 }
             }
@@ -712,7 +718,7 @@ static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
             uint64_t regionPixels = static_cast<uint64_t>(targetW) * static_cast<uint64_t>(targetH);
             uint64_t screenPixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
             bool isLargeVideo = regionPixels > (screenPixels / 4);
-            int quality = isLargeVideo ? 72 : 92;
+            int quality = isLargeVideo ? 62 : 92;
             bool force444 = !isLargeVideo;
 
             std::vector<uint8_t> jpg;

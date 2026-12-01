@@ -1071,17 +1071,13 @@ setInterval(() => {
   }
 }, 1000);
 
-// Watchdog to immediately alert user if stream stalls or host disconnects
+// Watchdog to immediately alert user if stream stalls
 setInterval(() => {
   if (viewer.hidden || relay?.readyState !== WebSocket.OPEN || !isSessionConnected) {
     if (freezeBanner) freezeBanner.hidden = true;
     return;
   }
   const now = Date.now();
-  if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 15000) {
-    disconnect("Disconnected: Host stopped responding or ended the session.");
-    return;
-  }
   if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 3500) {
     const elapsedSec = Math.round((now - lastFrameReceivedAt) / 1000);
     if (freezeBanner) {
