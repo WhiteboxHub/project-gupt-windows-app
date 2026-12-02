@@ -117,6 +117,15 @@ let webrtcDc = null;
 let webrtcRemoteDescSet = false;
 let webrtcRemoteCandidateQueue = [];
 
+// Milestone C.1: 5-second Diagnostic Telemetry Counters (Diagnostic-only)
+let diagRecvFrames = 0;
+let diagRenderedFrames = 0;
+let diagDroppedFrames = 0;
+let diagTotalBytes = 0;
+let diagMaxBytes = 0;
+let diagTotalDecodeMs = 0;
+let diagTotalRenderMs = 0;
+
 function cleanupWebRtcPeerConnection() {
   webrtcRemoteCandidateQueue = [];
   webrtcRemoteDescSet = false;
@@ -201,6 +210,9 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
   webrtcPc.ondatachannel = (event) => {
     webrtcDc = event.channel;
     console.log("[WebRTC] Remote DataChannel received:", webrtcDc.label);
+    webrtcDc.onopen = () => console.log("[WebRTC] DataChannel OPEN:", webrtcDc?.label);
+    webrtcDc.onclose = () => console.log("[WebRTC] DataChannel CLOSED:", webrtcDc?.label);
+    webrtcDc.onerror = (err) => console.warn("[WebRTC] DataChannel ERROR:", err);
   };
 
   if (isOfferer) {
@@ -567,8 +579,12 @@ function handleClientMessage(event) {
       }
 
       // Preserve strict FIFO frame sequence with bounded queue to prevent latency buildup
+      diagRecvFrames += 1;
+      diagTotalBytes += msg.payload.byteLength;
+      if (msg.payload.byteLength > diagMaxBytes) diagMaxBytes = msg.payload.byteLength;
       if (pendingFrames.length > 4) {
         pendingFrames.shift();
+        diagDroppedFrames += 1;
       }
       pendingFrames.push(msg.payload);
       processFrames().catch(err => console.error("Render loop error:", err));
@@ -764,9 +780,13 @@ async function renderFrame(payload) {
       resizeCanvas();
     }
 
+    const decT0 = performance.now();
     const blob = new Blob([frame.jpeg], { type: "image/jpeg" });
     const bitmap = await createImageBitmap(blob);
+    const decMs = performance.now() - decT0;
+    diagTotalDecodeMs += decMs;
 
+    const rendT0 = performance.now();
     // Blit frame directly onto native resolution canvas with zero intermediate copies or subpixel rounding
     ctx.drawImage(
       bitmap,
@@ -776,6 +796,8 @@ async function renderFrame(payload) {
       frame.updateHeight
     );
     bitmap.close();
+    diagTotalRenderMs += performance.now() - rendT0;
+    diagRenderedFrames += 1;
   } catch (err) {
     console.error("RENDER ERROR:", err);
     throw err;
@@ -1283,3 +1305,30 @@ setInterval(() => {
     if (freezeBanner) freezeBanner.hidden = true;
   }
 }, 1000);
+
+// Milestone C.1: 5-second diagnostic summary logger
+setInterval(() => {
+  if (viewer.hidden && !isSessionConnected && !hostActive) return;
+  const recv = diagRecvFrames;
+  const rend = diagRenderedFrames;
+  const drop = diagDroppedFrames;
+  const bytes = diagTotalBytes;
+  const maxB = diagMaxBytes;
+  const decMs = diagTotalDecodeMs;
+  const rendMs = diagTotalRenderMs;
+  diagRecvFrames = 0;
+  diagRenderedFrames = 0;
+  diagDroppedFrames = 0;
+  diagTotalBytes = 0;
+  diagMaxBytes = 0;
+  diagTotalDecodeMs = 0;
+  diagTotalRenderMs = 0;
+
+  console.log(
+    `[DIAG-CTRL 5s] recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
+      `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
+      `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
+      `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
+      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} dc=${webrtcDc?.readyState || "none"}`
+  );
+}, 5000);

@@ -208,6 +208,17 @@ static std::shared_ptr<rtc::DataChannel> g_WebRtcProbeDc;
 static std::function<void(const std::vector<uint8_t>&)> g_WebRtcSignalSend;
 static std::atomic<bool> g_WebRtcRemoteOfferApplied{false};
 static std::atomic<bool> g_WebRtcRemoteAnswerApplied{false};
+static std::atomic<int> g_WebRtcPcState{0};
+static std::atomic<int> g_WebRtcIceState{0};
+
+// ── Milestone C.1: 5-second Diagnostic Telemetry Counters (Diagnostic-only) ──
+static std::atomic<uint64_t> g_DiagCapFrames{0};
+static std::atomic<uint64_t> g_DiagSentFrames{0};
+static std::atomic<uint64_t> g_DiagDropQueueFrames{0};
+static std::atomic<uint64_t> g_DiagFrameBytes{0};
+static std::atomic<uint64_t> g_DiagMaxFrameBytes{0};
+static std::atomic<uint64_t> g_DiagEncMs{0};
+static std::atomic<uint64_t> g_DiagSendMs{0};
 
 static const char* WebRtcStateToStr(rtc::PeerConnection::State s) {
     switch (s) {
@@ -308,10 +319,12 @@ static void InitWebRtcPeerConnection(
         });
 
         pc->onStateChange([](rtc::PeerConnection::State state) {
+            g_WebRtcPcState = static_cast<int>(state);
             GuptLog("[WebRTC] PeerConnection state -> %s", WebRtcStateToStr(state));
         });
 
         pc->onIceStateChange([](rtc::PeerConnection::IceState state) {
+            g_WebRtcIceState = static_cast<int>(state);
             GuptLog("[WebRTC] ICE state -> %s", WebRtcIceStateToStr(state));
             if (state == rtc::PeerConnection::IceState::Connected || state == rtc::PeerConnection::IceState::Completed) {
                 std::shared_ptr<rtc::PeerConnection> pcCopy;
@@ -738,6 +751,7 @@ static void PushOutbound(std::vector<uint8_t> f, bool isUrgent) {
             // Keep up to 4 video frames in FIFO to ensure differential frames are delivered in order without drops
             if (g_FrameQueue.size() >= 4) {
                 g_FrameQueue.erase(g_FrameQueue.begin());
+                g_DiagDropQueueFrames++;
                 g_ForceFullScan = true; // Auto-heal ground truth if network ever drops a frame
             }
             g_FrameQueue.push_back(std::move(f));
@@ -961,7 +975,13 @@ static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
             bool force444 = !isLargeVideo;
 
             std::vector<uint8_t> jpg;
+            ULONGLONG encT0 = GetTickCount64();
             if(capturer->CaptureRegionJpeg(raw, w, h, targetX, targetY, targetW, targetH, jpg, quality, force444)) {
+                g_DiagEncMs += (GetTickCount64() - encT0);
+                uint64_t jpgSz = jpg.size();
+                g_DiagFrameBytes += jpgSz;
+                uint64_t prevMax = g_DiagMaxFrameBytes.load();
+                while (jpgSz > prevMax && !g_DiagMaxFrameBytes.compare_exchange_weak(prevMax, jpgSz)) {}
                 uint32_t fn = ++s_frameCounter;
                 g_HostLastSentFrameNum = fn;
                 g_HostLastFrameSendTick = GetTickCount64();
@@ -1004,7 +1024,10 @@ static void HostDeliveryLoop(gupt::core::network::TcpServer* srv) {
                     }
                 }
                 else if(g_Relay.connected) g_Relay.Send(pkt.data(), (uint32_t)pkt.size());
-                g_HostLastSendDurationMs = static_cast<uint32_t>(GetTickCount64() - t0);
+                ULONGLONG sendDur = GetTickCount64() - t0;
+                g_HostLastSendDurationMs = static_cast<uint32_t>(sendDur);
+                g_DiagSendMs += sendDur;
+                g_DiagSentFrames++;
             }
         }
     }
@@ -1642,6 +1665,34 @@ static void RunHostMode() {
                     g_Relay.Send(hb.data(), (uint32_t)hb.size());
                 }
             }
+            if (ticks % 3 == 0 && g_SessionActive.load()) {
+                uint64_t cap = g_DiagCapFrames.exchange(0);
+                uint64_t sent = g_DiagSentFrames.exchange(0);
+                uint64_t dropQ = g_DiagDropQueueFrames.exchange(0);
+                uint64_t bytes = g_DiagFrameBytes.exchange(0);
+                uint64_t maxB = g_DiagMaxFrameBytes.exchange(0);
+                uint64_t encMs = g_DiagEncMs.exchange(0);
+                uint64_t sendMs = g_DiagSendMs.exchange(0);
+                size_t fqSz = 0, sqSz = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g_SendMtx);
+                    fqSz = g_FrameQueue.size();
+                    sqSz = g_SendQueue.size();
+                }
+                std::string dcState = "none";
+                {
+                    std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                    if (g_WebRtcProbeDc) dcState = g_WebRtcProbeDc->isOpen() ? "open" : "closed/init";
+                }
+                GuptLog("[DIAG-HOST 6s] cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s",
+                    (unsigned long long)cap, (unsigned long long)sent, (unsigned long long)dropQ,
+                    sent ? (bytes / 1024.0 / sent) : 0.0, maxB / 1024.0,
+                    cap ? (encMs / (double)cap) : 0.0, sent ? (sendMs / (double)sent) : 0.0,
+                    fqSz, sqSz, g_Relay.connected.load() ? 1 : 0,
+                    WebRtcStateToStr(static_cast<rtc::PeerConnection::State>(g_WebRtcPcState.load())),
+                    WebRtcIceStateToStr(static_cast<rtc::PeerConnection::IceState>(g_WebRtcIceState.load())),
+                    dcState.c_str());
+            }
             Sleep(2000);
         }
     }).detach();
@@ -1724,6 +1775,7 @@ static void RunHostMode() {
                 uint64_t loopStart = GetTickCount64();
                 std::vector<uint8_t> raw; uint32_t w, h;
                 if(capturer.CaptureNextFrame(raw, w, h)) {
+                    g_DiagCapFrames++;
                     int32_t ox = 0, oy = 0, bw = 0, bh = 0;
                     capturer.GetMonitorBounds(ox, oy, bw, bh);
                     injector.SetMonitorBounds(ox, oy, bw > 0 ? bw : static_cast<int>(w), bh > 0 ? bh : static_cast<int>(h));
