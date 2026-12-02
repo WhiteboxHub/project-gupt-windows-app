@@ -20,6 +20,50 @@ set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi co
 set(CORE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 
 # ════════════════════════════════════════════════════════
+#   WebRTC DataChannel Dependency (libdatachannel + MbedTLS, static /MT)
+# ════════════════════════════════════════════════════════
+include(FetchContent)
+
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
+set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    mbedtls
+    GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
+    GIT_TAG v3.6.2
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(mbedtls)
+
+if(NOT TARGET MbedTLS::MbedTLS)
+    add_library(MbedTLS::MbedTLS INTERFACE IMPORTED)
+    target_link_libraries(MbedTLS::MbedTLS INTERFACE mbedtls mbedx509 mbedcrypto)
+    target_include_directories(MbedTLS::MbedTLS INTERFACE
+        ${mbedtls_SOURCE_DIR}/include
+        ${mbedtls_BINARY_DIR}/include
+    )
+endif()
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
+set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
+set(USE_NICE OFF CACHE BOOL "" FORCE)
+set(NO_MEDIA ON CACHE BOOL "" FORCE)
+set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
+set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+set(NO_TESTS ON CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    libdatachannel
+    GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+    GIT_TAG v0.22.4
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(libdatachannel)
+
+# ════════════════════════════════════════════════════════
 #   Gupt.exe  —  Unified single executable (Host + Client)
 #   Portable: statically linked, no MSVC runtime DLLs needed
 # ════════════════════════════════════════════════════════
@@ -45,7 +89,8 @@ add_executable(Gupt WIN32
     resources.rc
 )
 target_include_directories(Gupt PRIVATE ${CORE_INCLUDES})
-target_link_libraries(Gupt PRIVATE ${WINDOWS_LIBS})
+target_compile_definitions(Gupt PRIVATE RTC_STATIC)
+target_link_libraries(Gupt PRIVATE ${WINDOWS_LIBS} LibDataChannel::LibDataChannelStatic)
 set_target_properties(Gupt PROPERTIES 
     FOLDER "Applications"
     LINK_FLAGS "/MANIFESTUAC:\"level='requireAdministrator' uiAccess='false'\""

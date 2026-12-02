@@ -32,6 +32,7 @@
 #include "Core/Audio/AudioPlayer.h"
 #include <dbghelp.h>
 #include <wincrypt.h>
+#include <rtc/rtc.hpp>
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -2364,6 +2365,12 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE h, HINSTANCE, LPSTR, int) {
     SetUnhandledExceptionFilter(GuptCrashHandler);
     GuptLog("Gupt process started. Command line: %s", GetCommandLineA());
+    {
+        // Milestone A compile/link verification for static libdatachannel (no PeerConnection created yet)
+        rtc::InitLogger(rtc::LogLevel::None);
+        rtc::Configuration rtcProbeConfig;
+        (void)rtcProbeConfig;
+    }
 
     typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
     HMODULE hUser32 = GetModuleHandleA("user32.dll");
