@@ -36,10 +36,12 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(mbedtls)
+target_compile_definitions(mbedtls PUBLIC MBEDTLS_SSL_DTLS_SRTP)
 
 if(NOT TARGET MbedTLS::MbedTLS)
     add_library(MbedTLS::MbedTLS INTERFACE IMPORTED)
     target_link_libraries(MbedTLS::MbedTLS INTERFACE mbedtls mbedx509 mbedcrypto)
+    target_compile_definitions(MbedTLS::MbedTLS INTERFACE MBEDTLS_SSL_DTLS_SRTP)
     target_include_directories(MbedTLS::MbedTLS INTERFACE
         ${mbedtls_SOURCE_DIR}/include
         ${mbedtls_BINARY_DIR}/include
