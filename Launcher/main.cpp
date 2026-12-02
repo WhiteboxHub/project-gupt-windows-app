@@ -342,8 +342,21 @@ static void InitWebRtcPeerConnection(
             }
         });
 
+        pc->onGatheringStateChange([](rtc::PeerConnection::GatheringState state) {
+            const char* gStr = "Unknown";
+            switch (state) {
+                case rtc::PeerConnection::GatheringState::New: gStr = "New"; break;
+                case rtc::PeerConnection::GatheringState::InProgress: gStr = "InProgress"; break;
+                case rtc::PeerConnection::GatheringState::Complete: gStr = "Complete"; break;
+            }
+            GuptLog("[WebRTC] ICE gathering state -> %s", gStr);
+        });
+
         pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) {
             GuptLog("[WebRTC] Remote DataChannel received: %s", dc->label().c_str());
+            dc->onOpen([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel OPEN: %s", lbl.c_str()); });
+            dc->onClosed([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str()); });
+            dc->onError([lbl = dc->label()](std::string err) { GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str()); });
             std::lock_guard<std::mutex> lk(g_WebRtcMtx);
             g_WebRtcProbeDc = dc;
         });
@@ -351,6 +364,9 @@ static void InitWebRtcPeerConnection(
         if (isOfferer) {
             // Milestone C: create probe DataChannel so libdatachannel generates SCTP/DataChannel SDP Offer
             auto dc = pc->createDataChannel("gupt-probe");
+            dc->onOpen([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel OPEN: %s", lbl.c_str()); });
+            dc->onClosed([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str()); });
+            dc->onError([lbl = dc->label()](std::string err) { GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str()); });
             {
                 std::lock_guard<std::mutex> lk(g_WebRtcMtx);
                 g_WebRtcProbeDc = dc;
@@ -1665,7 +1681,7 @@ static void RunHostMode() {
                     g_Relay.Send(hb.data(), (uint32_t)hb.size());
                 }
             }
-            if (ticks % 3 == 0 && g_SessionActive.load()) {
+            if (ticks % 3 == 0) {
                 uint64_t cap = g_DiagCapFrames.exchange(0);
                 uint64_t sent = g_DiagSentFrames.exchange(0);
                 uint64_t dropQ = g_DiagDropQueueFrames.exchange(0);
@@ -1684,7 +1700,8 @@ static void RunHostMode() {
                     std::lock_guard<std::mutex> lk(g_WebRtcMtx);
                     if (g_WebRtcProbeDc) dcState = g_WebRtcProbeDc->isOpen() ? "open" : "closed/init";
                 }
-                GuptLog("[DIAG-HOST 6s] cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s",
+                GuptLog("[DIAG-HOST 6s] active=%d approved=%d cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s",
+                    g_SessionActive.load() ? 1 : 0, g_HostApproved.load() ? 1 : 0,
                     (unsigned long long)cap, (unsigned long long)sent, (unsigned long long)dropQ,
                     sent ? (bytes / 1024.0 / sent) : 0.0, maxB / 1024.0,
                     cap ? (encMs / (double)cap) : 0.0, sent ? (sendMs / (double)sent) : 0.0,

@@ -126,6 +126,44 @@ let diagMaxBytes = 0;
 let diagTotalDecodeMs = 0;
 let diagTotalRenderMs = 0;
 
+const DIAG_MAX_BUFFER = 100;
+let diagLogQueue = [];
+let diagFlushTimer = null;
+
+function flushDiagLogs() {
+  diagFlushTimer = null;
+  if (diagLogQueue.length === 0) return;
+  const batch = diagLogQueue.splice(0, diagLogQueue.length);
+  if (window.__TAURI__?.core?.invoke) {
+    window.__TAURI__.core.invoke("append_diag_logs", { entries: batch }).catch(() => {});
+  }
+}
+
+function diagLog(level, tag, message, flushImmediately = false) {
+  const ts = new Date().toISOString();
+  const line = `[${ts}] [${level}] [${tag}] ${message}`;
+  if (level === "ERROR") console.error(line);
+  else if (level === "WARN") console.warn(line);
+  else console.log(line);
+
+  if (diagLogQueue.length >= DIAG_MAX_BUFFER) {
+    diagLogQueue.shift();
+  }
+  diagLogQueue.push(line);
+
+  if (flushImmediately) {
+    if (diagFlushTimer) {
+      clearTimeout(diagFlushTimer);
+      diagFlushTimer = null;
+    }
+    flushDiagLogs();
+  } else if (!diagFlushTimer) {
+    diagFlushTimer = setTimeout(flushDiagLogs, 1000);
+  }
+}
+
+diagLog("INFO", "Gupt-UI", `Initialized (RTCPeerConnection=${typeof RTCPeerConnection === "function"})`, true);
+
 function cleanupWebRtcPeerConnection() {
   webrtcRemoteCandidateQueue = [];
   webrtcRemoteDescSet = false;
@@ -136,7 +174,7 @@ function cleanupWebRtcPeerConnection() {
   if (webrtcPc) {
     try { webrtcPc.close(); } catch (e) {}
     webrtcPc = null;
-    console.log("[WebRTC] PeerConnection closed and cleaned up");
+    diagLog("INFO", "WebRTC", "PeerConnection closed and cleaned up", true);
   }
 }
 
@@ -146,9 +184,9 @@ async function flushWebRtcCandidateQueue() {
     const item = webrtcRemoteCandidateQueue.shift();
     try {
       await webrtcPc.addIceCandidate(item);
-      console.log("[WebRTC] Added queued remote ICE candidate");
+      diagLog("INFO", "WebRTC", `Added queued remote ICE candidate (${item.candidate?.slice(0, 60) || ""})`);
     } catch (err) {
-      console.warn("[WebRTC] Failed to add queued ICE candidate:", err);
+      diagLog("WARN", "WebRTC", `Failed to add queued ICE candidate: ${err?.message || err}`);
     }
   }
 }
@@ -156,38 +194,54 @@ async function flushWebRtcCandidateQueue() {
 async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
   cleanupWebRtcPeerConnection();
   if (typeof RTCPeerConnection !== "function") {
-    console.warn("[WebRTC] RTCPeerConnection is unavailable in this WebView runtime");
+    diagLog("ERROR", "WebRTC", "RTCPeerConnection is unavailable in this WebView runtime", true);
     return;
   }
 
-  webrtcPc = new RTCPeerConnection({
-    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-  });
+  try {
+    webrtcPc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    });
+    diagLog("INFO", "WebRTC", `PeerConnection created (role=${localRole}, session=${sessionId}, offerer=${isOfferer})`, true);
+  } catch (err) {
+    diagLog("ERROR", "WebRTC", `PeerConnection creation failed: ${err?.message || err}`, true);
+    return;
+  }
+
+  webrtcPc.onicegatheringstatechange = () => {
+    diagLog("INFO", "WebRTC", `iceGatheringState -> ${webrtcPc?.iceGatheringState || "closed"}`);
+  };
 
   webrtcPc.onicecandidate = (event) => {
-    if (event.candidate && event.candidate.candidate && relay?.readyState === WebSocket.OPEN) {
-      console.log(`[WebRTC] Local ICE candidate (${localRole}):`, event.candidate.candidate);
-      relay.send(
-        encodeWebRtcCandidate(
-          sessionId,
-          localRole,
-          event.candidate.sdpMid ?? "",
-          typeof event.candidate.sdpMLineIndex === "number" ? event.candidate.sdpMLineIndex : 0,
-          event.candidate.usernameFragment ?? "",
-          event.candidate.candidate
-        )
-      );
+    if (event.candidate && event.candidate.candidate) {
+      diagLog("INFO", "WebRTC", `Local ICE candidate (${localRole}): ${event.candidate.candidate}`);
+      if (relay?.readyState === WebSocket.OPEN) {
+        relay.send(
+          encodeWebRtcCandidate(
+            sessionId,
+            localRole,
+            event.candidate.sdpMid ?? "",
+            typeof event.candidate.sdpMLineIndex === "number" ? event.candidate.sdpMLineIndex : 0,
+            event.candidate.usernameFragment ?? "",
+            event.candidate.candidate
+          )
+        );
+      }
+    } else if (!event.candidate) {
+      diagLog("INFO", "WebRTC", `Local ICE gathering complete (${localRole})`);
     }
   };
 
   webrtcPc.onconnectionstatechange = () => {
     const state = webrtcPc?.connectionState;
-    console.log("[WebRTC] connectionState ->", state);
+    const lvl = state === "failed" ? "ERROR" : "INFO";
+    diagLog(lvl, "WebRTC", `connectionState -> ${state}`, state === "connected" || state === "failed");
   };
 
   webrtcPc.oniceconnectionstatechange = () => {
     const iceState = webrtcPc?.iceConnectionState;
-    console.log("[WebRTC] iceConnectionState ->", iceState);
+    const lvl = iceState === "failed" ? "ERROR" : "INFO";
+    diagLog(lvl, "WebRTC", `iceConnectionState -> ${iceState}`, iceState === "connected" || iceState === "failed");
     if (iceState === "connected" || iceState === "completed") {
       try {
         webrtcPc?.getStats?.().then((stats) => {
@@ -195,11 +249,7 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
             if (report.type === "candidate-pair" && report.state === "succeeded") {
               const local = stats.get(report.localCandidateId);
               const remote = stats.get(report.remoteCandidateId);
-              console.log("[WebRTC] Selected ICE pair:", {
-                localType: local?.candidateType,
-                remoteType: remote?.candidateType,
-                protocol: local?.protocol,
-              });
+              diagLog("INFO", "WebRTC", `Selected ICE pair: local=${local?.candidateType} remote=${remote?.candidateType} proto=${local?.protocol}`, true);
             }
           });
         }).catch(() => {});
@@ -209,22 +259,30 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
 
   webrtcPc.ondatachannel = (event) => {
     webrtcDc = event.channel;
-    console.log("[WebRTC] Remote DataChannel received:", webrtcDc.label);
-    webrtcDc.onopen = () => console.log("[WebRTC] DataChannel OPEN:", webrtcDc?.label);
-    webrtcDc.onclose = () => console.log("[WebRTC] DataChannel CLOSED:", webrtcDc?.label);
-    webrtcDc.onerror = (err) => console.warn("[WebRTC] DataChannel ERROR:", err);
+    diagLog("INFO", "WebRTC", `Remote DataChannel received: ${webrtcDc.label}`, true);
+    webrtcDc.onopen = () => diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
+    webrtcDc.onclose = () => diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
+    webrtcDc.onerror = (err) => diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
   };
 
   if (isOfferer) {
-    webrtcDc = webrtcPc.createDataChannel("gupt-probe");
-    const offer = await webrtcPc.createOffer();
-    await webrtcPc.setLocalDescription(offer);
-    if (relay?.readyState === WebSocket.OPEN) {
-      console.log(`[WebRTC] Sending SDP Offer (role=${localRole}, len=${offer.sdp.length})`);
-      relay.send(encodeWebRtcOffer(sessionId, localRole, offer.sdp));
+    try {
+      webrtcDc = webrtcPc.createDataChannel("gupt-probe");
+      diagLog("INFO", "WebRTC", `Created DataChannel: ${webrtcDc.label}`, true);
+      webrtcDc.onopen = () => diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
+      webrtcDc.onclose = () => diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
+      webrtcDc.onerror = (err) => diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
+      const offer = await webrtcPc.createOffer();
+      await webrtcPc.setLocalDescription(offer);
+      if (relay?.readyState === WebSocket.OPEN) {
+        diagLog("INFO", "WebRTC", `Sending SDP Offer (role=${localRole}, len=${offer.sdp.length})`, true);
+        relay.send(encodeWebRtcOffer(sessionId, localRole, offer.sdp));
+      }
+    } catch (err) {
+      diagLog("ERROR", "WebRTC", `Offer creation/send failed: ${err?.message || err}`, true);
     }
   } else {
-    console.log(`[WebRTC] PeerConnection initialized as Answerer (role=${localRole}, session=${sessionId})`);
+    diagLog("INFO", "WebRTC", `PeerConnection ready as Answerer (role=${localRole}, session=${sessionId})`, true);
   }
 }
 
@@ -236,30 +294,41 @@ async function handleWebRtcSignaling(type, payload, localRole, expectedPeerRole,
       return;
     }
     if (type === MessageType.WebRtcOffer) {
+      diagLog("INFO", "WebRTC", `Received SDP Offer (role=${parsed.role}, len=${parsed.sdp.length})`, true);
       if (!webrtcPc) {
         await initWebRtcPeerConnection(localRole, sessionId, false);
       }
       if (!webrtcPc || webrtcRemoteDescSet) {
-        console.log("[WebRTC] Ignoring duplicate SDP Offer");
+        diagLog("WARN", "WebRTC", "Ignoring duplicate SDP Offer");
         return;
       }
-      await webrtcPc.setRemoteDescription({ type: "offer", sdp: parsed.sdp });
-      webrtcRemoteDescSet = true;
-      await flushWebRtcCandidateQueue();
-      const answer = await webrtcPc.createAnswer();
-      await webrtcPc.setLocalDescription(answer);
-      if (relay?.readyState === WebSocket.OPEN) {
-        console.log(`[WebRTC] Sending SDP Answer (role=${localRole}, len=${answer.sdp.length})`);
-        relay.send(encodeWebRtcAnswer(sessionId, localRole, answer.sdp));
+      try {
+        await webrtcPc.setRemoteDescription({ type: "offer", sdp: parsed.sdp });
+        webrtcRemoteDescSet = true;
+        diagLog("INFO", "WebRTC", "Applied remote SDP Offer", true);
+        await flushWebRtcCandidateQueue();
+        const answer = await webrtcPc.createAnswer();
+        await webrtcPc.setLocalDescription(answer);
+        if (relay?.readyState === WebSocket.OPEN) {
+          diagLog("INFO", "WebRTC", `Sending SDP Answer (role=${localRole}, len=${answer.sdp.length})`, true);
+          relay.send(encodeWebRtcAnswer(sessionId, localRole, answer.sdp));
+        }
+      } catch (err) {
+        diagLog("ERROR", "WebRTC", `Offer/Answer processing failed: ${err?.message || err}`, true);
       }
     } else {
       if (!webrtcPc || webrtcRemoteDescSet) {
-        console.log("[WebRTC] Ignoring duplicate/unsolicited SDP Answer");
+        diagLog("WARN", "WebRTC", "Ignoring duplicate/unsolicited SDP Answer");
         return;
       }
-      await webrtcPc.setRemoteDescription({ type: "answer", sdp: parsed.sdp });
-      webrtcRemoteDescSet = true;
-      await flushWebRtcCandidateQueue();
+      try {
+        await webrtcPc.setRemoteDescription({ type: "answer", sdp: parsed.sdp });
+        webrtcRemoteDescSet = true;
+        diagLog("INFO", "WebRTC", "Applied remote SDP Answer", true);
+        await flushWebRtcCandidateQueue();
+      } catch (err) {
+        diagLog("ERROR", "WebRTC", `setRemoteDescription(Answer) failed: ${err?.message || err}`, true);
+      }
     }
   } else if (type === MessageType.WebRtcCandidate) {
     const parsed = decodeWebRtcCandidate(payload);
@@ -387,6 +456,7 @@ async function startClient() {
   clearCanvas(`Connecting to host (${session})...`);
   showViewer();
   streamStatus.textContent = "Connecting to host...";
+  diagLog("INFO", "Session", `Starting client session=${session}`, true);
   connectRelay("client", session);
 }
 
@@ -450,6 +520,7 @@ function connectRelay(role, session) {
 
   relay.addEventListener("open", () => {
     reconnectAttempts = 0;
+    diagLog("INFO", "Relay-WS", `WebSocket OPEN (role=${role}, session=${session})`, true);
     if (role === "host") {
       if (activeHostSecret) {
         relay.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
@@ -462,8 +533,12 @@ function connectRelay(role, session) {
   });
 
   relay.addEventListener("message", role === "client" ? handleClientMessage : handleHostMessage);
-  relay.addEventListener("close", () => handleRelayClose(role, session));
+  relay.addEventListener("close", (ev) => {
+    diagLog("WARN", "Relay-WS", `WebSocket CLOSED (role=${role}, session=${session}, code=${ev?.code}, reason=${ev?.reason || ""})`, true);
+    handleRelayClose(role, session);
+  });
   relay.addEventListener("error", () => {
+    diagLog("ERROR", "Relay-WS", `WebSocket ERROR (role=${role}, session=${session})`, true);
     reportError(`${role}-relay`, `Relay websocket error for session ${session}`);
   });
 }
@@ -946,6 +1021,7 @@ function showViewer() {
 }
 
 function disconnect(reason = "") {
+  diagLog("INFO", "Session", `Disconnecting session=${activeSessionId || "none"} reason="${reason || "user"}"`, true);
   intentionalDisconnect = true;
   isSessionConnected = false;
   hostApproved = false;
@@ -1306,9 +1382,8 @@ setInterval(() => {
   }
 }, 1000);
 
-// Milestone C.1: 5-second diagnostic summary logger
+  // Milestone C.1: 5-second diagnostic summary logger (always active across lifecycle)
 setInterval(() => {
-  if (viewer.hidden && !isSessionConnected && !hostActive) return;
   const recv = diagRecvFrames;
   const rend = diagRenderedFrames;
   const drop = diagDroppedFrames;
@@ -1324,11 +1399,14 @@ setInterval(() => {
   diagTotalDecodeMs = 0;
   diagTotalRenderMs = 0;
 
-  console.log(
-    `[DIAG-CTRL 5s] recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
+  const phase = isSessionConnected ? "connected" : (hostApproved ? "hosting" : (!viewer.hidden ? "connecting" : "idle"));
+  diagLog(
+    "INFO",
+    "DIAG-CTRL 5s",
+    `phase=${phase} recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
       `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
       `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
       `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
-      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} dc=${webrtcDc?.readyState || "none"}`
+      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"}`
   );
 }, 5000);

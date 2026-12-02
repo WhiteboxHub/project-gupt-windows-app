@@ -16,6 +16,7 @@ const MOUSE_BUTTON_MOVE_ONLY: u8 = 255;
 
 lazy_static! {
     static ref INPUT: Mutex<Option<Enigo>> = Mutex::new(None);
+    static ref DIAG_LOG_MTX: Mutex<()> = Mutex::new(());
 }
 
 #[tauri::command]
@@ -260,7 +261,38 @@ fn write_clipboard(text: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn append_diag_logs(entries: Vec<String>) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    for line in &entries {
+        println!("{line}");
+    }
+    if let Ok(log_dir) = gupt_log_dir() {
+        let _guard = DIAG_LOG_MTX.lock();
+        let _ = fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("session.log");
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() >= 2 * 1024 * 1024 {
+                let bak_path = log_dir.join("session.log.1");
+                let _ = fs::rename(&log_path, bak_path);
+            }
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            use std::io::Write;
+            for line in &entries {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
+    if let Ok(log_dir) = gupt_log_dir() {
+        println!("[Gupt-Rust] Diagnostic log file: {}", log_dir.join("session.log").display());
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             platform_capabilities,
@@ -268,6 +300,7 @@ fn main() {
             inject_mouse,
             inject_keyboard,
             save_error_report,
+            append_diag_logs,
             read_clipboard,
             write_clipboard
         ])
@@ -315,6 +348,23 @@ fn display_size_for_input(_window: &tauri::Window, _input: &Enigo) -> Result<(i3
 fn normalized_to_pixel(value: f32, size: i32) -> i32 {
     let max = size.saturating_sub(1).max(0) as f32;
     (value.clamp(0.0, 1.0) * max).round() as i32
+}
+
+fn gupt_log_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("LOCALAPPDATA") {
+            return Ok(PathBuf::from(appdata).join("Gupt"));
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        return Ok(PathBuf::from(home).join("Library").join("Logs").join("Gupt"));
+    }
+
+    std::env::current_dir()
+        .map(|path| path.join("gupt-logs"))
+        .map_err(|err| err.to_string())
 }
 
 fn gupt_report_dir() -> Result<PathBuf, String> {
