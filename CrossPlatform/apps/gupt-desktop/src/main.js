@@ -13,6 +13,11 @@ import {
   encodeMouseButton,
   encodeMouseMove,
   encodeMouseWheel,
+  encodeWebRtcOffer,
+  encodeWebRtcAnswer,
+  decodeWebRtcSdp,
+  encodeWebRtcCandidate,
+  decodeWebRtcCandidate,
 } from "./protocol.js";
 
 const SIGNALING_HOST = "gupt-signal-server-560359652969.us-central1.run.app";
@@ -105,6 +110,167 @@ let hostApproved = false;
 let hostApprovalPending = false;
 let relayAuthenticated = false;
 let activeHostSecret = "";
+
+// ── Phase 2.2 Milestone C: WebRTC PeerConnection & SDP/ICE Signaling ─────────
+let webrtcPc = null;
+let webrtcDc = null;
+let webrtcRemoteDescSet = false;
+let webrtcRemoteCandidateQueue = [];
+
+function cleanupWebRtcPeerConnection() {
+  webrtcRemoteCandidateQueue = [];
+  webrtcRemoteDescSet = false;
+  if (webrtcDc) {
+    try { webrtcDc.close(); } catch (e) {}
+    webrtcDc = null;
+  }
+  if (webrtcPc) {
+    try { webrtcPc.close(); } catch (e) {}
+    webrtcPc = null;
+    console.log("[WebRTC] PeerConnection closed and cleaned up");
+  }
+}
+
+async function flushWebRtcCandidateQueue() {
+  if (!webrtcPc || !webrtcRemoteDescSet) return;
+  while (webrtcRemoteCandidateQueue.length > 0) {
+    const item = webrtcRemoteCandidateQueue.shift();
+    try {
+      await webrtcPc.addIceCandidate(item);
+      console.log("[WebRTC] Added queued remote ICE candidate");
+    } catch (err) {
+      console.warn("[WebRTC] Failed to add queued ICE candidate:", err);
+    }
+  }
+}
+
+async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
+  cleanupWebRtcPeerConnection();
+  if (typeof RTCPeerConnection !== "function") {
+    console.warn("[WebRTC] RTCPeerConnection is unavailable in this WebView runtime");
+    return;
+  }
+
+  webrtcPc = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+  });
+
+  webrtcPc.onicecandidate = (event) => {
+    if (event.candidate && event.candidate.candidate && relay?.readyState === WebSocket.OPEN) {
+      console.log(`[WebRTC] Local ICE candidate (${localRole}):`, event.candidate.candidate);
+      relay.send(
+        encodeWebRtcCandidate(
+          sessionId,
+          localRole,
+          event.candidate.sdpMid ?? "",
+          typeof event.candidate.sdpMLineIndex === "number" ? event.candidate.sdpMLineIndex : 0,
+          event.candidate.usernameFragment ?? "",
+          event.candidate.candidate
+        )
+      );
+    }
+  };
+
+  webrtcPc.onconnectionstatechange = () => {
+    const state = webrtcPc?.connectionState;
+    console.log("[WebRTC] connectionState ->", state);
+  };
+
+  webrtcPc.oniceconnectionstatechange = () => {
+    const iceState = webrtcPc?.iceConnectionState;
+    console.log("[WebRTC] iceConnectionState ->", iceState);
+    if (iceState === "connected" || iceState === "completed") {
+      try {
+        webrtcPc?.getStats?.().then((stats) => {
+          stats.forEach((report) => {
+            if (report.type === "candidate-pair" && report.state === "succeeded") {
+              const local = stats.get(report.localCandidateId);
+              const remote = stats.get(report.remoteCandidateId);
+              console.log("[WebRTC] Selected ICE pair:", {
+                localType: local?.candidateType,
+                remoteType: remote?.candidateType,
+                protocol: local?.protocol,
+              });
+            }
+          });
+        }).catch(() => {});
+      } catch (e) {}
+    }
+  };
+
+  webrtcPc.ondatachannel = (event) => {
+    webrtcDc = event.channel;
+    console.log("[WebRTC] Remote DataChannel received:", webrtcDc.label);
+  };
+
+  if (isOfferer) {
+    webrtcDc = webrtcPc.createDataChannel("gupt-probe");
+    const offer = await webrtcPc.createOffer();
+    await webrtcPc.setLocalDescription(offer);
+    if (relay?.readyState === WebSocket.OPEN) {
+      console.log(`[WebRTC] Sending SDP Offer (role=${localRole}, len=${offer.sdp.length})`);
+      relay.send(encodeWebRtcOffer(sessionId, localRole, offer.sdp));
+    }
+  } else {
+    console.log(`[WebRTC] PeerConnection initialized as Answerer (role=${localRole}, session=${sessionId})`);
+  }
+}
+
+async function handleWebRtcSignaling(type, payload, localRole, expectedPeerRole, sessionId) {
+  if (type === MessageType.WebRtcOffer || type === MessageType.WebRtcAnswer) {
+    const parsed = decodeWebRtcSdp(payload);
+    if (!parsed || parsed.sessionId !== sessionId || parsed.role !== expectedPeerRole || !parsed.sdp) {
+      console.warn("[WebRTC] Rejected invalid/mismatched SDP message");
+      return;
+    }
+    if (type === MessageType.WebRtcOffer) {
+      if (!webrtcPc) {
+        await initWebRtcPeerConnection(localRole, sessionId, false);
+      }
+      if (!webrtcPc || webrtcRemoteDescSet) {
+        console.log("[WebRTC] Ignoring duplicate SDP Offer");
+        return;
+      }
+      await webrtcPc.setRemoteDescription({ type: "offer", sdp: parsed.sdp });
+      webrtcRemoteDescSet = true;
+      await flushWebRtcCandidateQueue();
+      const answer = await webrtcPc.createAnswer();
+      await webrtcPc.setLocalDescription(answer);
+      if (relay?.readyState === WebSocket.OPEN) {
+        console.log(`[WebRTC] Sending SDP Answer (role=${localRole}, len=${answer.sdp.length})`);
+        relay.send(encodeWebRtcAnswer(sessionId, localRole, answer.sdp));
+      }
+    } else {
+      if (!webrtcPc || webrtcRemoteDescSet) {
+        console.log("[WebRTC] Ignoring duplicate/unsolicited SDP Answer");
+        return;
+      }
+      await webrtcPc.setRemoteDescription({ type: "answer", sdp: parsed.sdp });
+      webrtcRemoteDescSet = true;
+      await flushWebRtcCandidateQueue();
+    }
+  } else if (type === MessageType.WebRtcCandidate) {
+    const parsed = decodeWebRtcCandidate(payload);
+    if (!parsed || parsed.sessionId !== sessionId || parsed.role !== expectedPeerRole || !parsed.candidate) {
+      return;
+    }
+    const candInit = {
+      candidate: parsed.candidate,
+      sdpMid: parsed.sdpMid || null,
+      sdpMLineIndex: parsed.sdpMLineIndex >= 0 ? parsed.sdpMLineIndex : 0,
+    };
+    if (!webrtcPc || !webrtcRemoteDescSet) {
+      webrtcRemoteCandidateQueue.push(candInit);
+    } else {
+      try {
+        await webrtcPc.addIceCandidate(candInit);
+        console.log("[WebRTC] Added remote ICE candidate");
+      } catch (err) {
+        console.warn("[WebRTC] addIceCandidate failed:", err);
+      }
+    }
+  }
+}
 let relay = null;
 let remoteWidth = 0;
 let remoteHeight = 0;
@@ -293,6 +459,7 @@ function connectRelay(role, session) {
 function handleRelayClose(role, session) {
   isSessionConnected = false;
   relayAuthenticated = false;
+  cleanupWebRtcPeerConnection();
   if (role === "host") {
     hostApproved = false;
     hostApprovalPending = false;
@@ -372,7 +539,19 @@ function handleClientMessage(event) {
       } else {
         lastFrameReceivedAt = Date.now();
         if (freezeBanner) freezeBanner.hidden = true;
+        initWebRtcPeerConnection("controller", activeSessionId, false).catch((err) =>
+          console.error("[WebRTC] Client init error:", err)
+        );
       }
+    } else if (
+      msg.type === MessageType.WebRtcOffer ||
+      msg.type === MessageType.WebRtcAnswer ||
+      msg.type === MessageType.WebRtcCandidate
+    ) {
+      if (!isSessionConnected) continue;
+      handleWebRtcSignaling(msg.type, msg.payload, "controller", "host", activeSessionId).catch((err) =>
+        console.error("[WebRTC] Client signaling error:", err)
+      );
     } else if (msg.type === MessageType.FrameData) {
       isSessionConnected = true;
       if (streamStatus.textContent !== "Connected") {
@@ -441,9 +620,13 @@ function resolveHostApproval(approved) {
     if (!hostActive && hostCapture) {
       startHostStreaming();
     }
+    initWebRtcPeerConnection("host", activeSessionId, true).catch((err) =>
+      console.error("[WebRTC] Host init error:", err)
+    );
   } else {
     hostApproved = false;
     hostActive = false;
+    cleanupWebRtcPeerConnection();
     relay?.send(encodeConnectResponse(false, "Rejected by host"));
     statusMsg.textContent = `Connection rejected. Session ID: ${activeSessionId}`;
   }
@@ -483,11 +666,20 @@ function handleHostMessage(event) {
       hostApproved = false;
       hostApprovalPending = false;
       hostActive = false;
+      cleanupWebRtcPeerConnection();
       if (hostApprovalModal) hostApprovalModal.hidden = true;
       statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId}`;
     } else if (!hostApproved) {
       // Strict authorization gate: reject MouseEvent, KeyboardEvent, ClipboardText before approval or after disconnect
       continue;
+    } else if (
+      msg.type === MessageType.WebRtcOffer ||
+      msg.type === MessageType.WebRtcAnswer ||
+      msg.type === MessageType.WebRtcCandidate
+    ) {
+      handleWebRtcSignaling(msg.type, msg.payload, "host", "controller", activeSessionId).catch((err) =>
+        console.error("[WebRTC] Host signaling error:", err)
+      );
     } else if (msg.type === MessageType.MouseEvent) {
       if (window.__TAURI__ && window.__TAURI__.core) {
         const view = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.byteLength);
@@ -750,8 +942,9 @@ function disconnect(reason = "") {
     }
   }
 
-  // 2. Stop host streaming if hosting
+  // 2. Stop host streaming & cleanup WebRTC if active
   stopHostStreaming();
+  cleanupWebRtcPeerConnection();
 
   // 3. Cleanly terminate WebSocket relay
   if (relay) {
