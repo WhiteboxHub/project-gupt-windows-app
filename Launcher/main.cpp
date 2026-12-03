@@ -205,13 +205,19 @@ static PendingApprovalState g_PendingApproval;
 static std::mutex g_WebRtcMtx;
 static std::shared_ptr<rtc::PeerConnection> g_WebRtcPc;
 static std::shared_ptr<rtc::DataChannel> g_WebRtcProbeDc;
+static std::shared_ptr<rtc::DataChannel> g_WebRtcControlDc;
+static std::atomic<bool> g_WebRtcControlOpen{false};
+static std::atomic<uint64_t> g_WebRtcGeneration{0};
+static std::string g_WebRtcRole;
+static std::string g_WebRtcSelectedPairType = "unknown";
 static std::function<void(const std::vector<uint8_t>&)> g_WebRtcSignalSend;
+static std::function<void(gupt::shared::MessageType, const std::vector<uint8_t>&)> g_WebRtcHostControlDispatcher;
 static std::atomic<bool> g_WebRtcRemoteOfferApplied{false};
 static std::atomic<bool> g_WebRtcRemoteAnswerApplied{false};
 static std::atomic<int> g_WebRtcPcState{0};
 static std::atomic<int> g_WebRtcIceState{0};
 
-// ── Milestone C.1: 5-second Diagnostic Telemetry Counters (Diagnostic-only) ──
+// ── Milestone C.1 / D: Diagnostic Telemetry Counters (Diagnostic-only) ──
 static std::atomic<uint64_t> g_DiagCapFrames{0};
 static std::atomic<uint64_t> g_DiagSentFrames{0};
 static std::atomic<uint64_t> g_DiagDropQueueFrames{0};
@@ -219,6 +225,20 @@ static std::atomic<uint64_t> g_DiagFrameBytes{0};
 static std::atomic<uint64_t> g_DiagMaxFrameBytes{0};
 static std::atomic<uint64_t> g_DiagEncMs{0};
 static std::atomic<uint64_t> g_DiagSendMs{0};
+
+static std::atomic<uint64_t> g_DiagCtrlWebRtcSent{0};
+static std::atomic<uint64_t> g_DiagCtrlRelaySent{0};
+static std::atomic<uint64_t> g_DiagCtrlSendFail{0};
+static std::atomic<uint64_t> g_DiagCtrlWebRtcRecv{0};
+static std::atomic<uint64_t> g_DiagCtrlRelayRecv{0};
+static std::atomic<uint64_t> g_DiagKbdWebRtcSent{0};
+static std::atomic<uint64_t> g_DiagKbdRelaySent{0};
+static std::atomic<uint64_t> g_DiagMouseWebRtcSent{0};
+static std::atomic<uint64_t> g_DiagMouseRelaySent{0};
+static std::atomic<uint64_t> g_DiagAckWebRtcSent{0};
+static std::atomic<uint64_t> g_DiagAckRelaySent{0};
+static std::atomic<uint64_t> g_DiagAckWebRtcRecv{0};
+static std::atomic<uint64_t> g_DiagAckRelayRecv{0};
 
 static const char* WebRtcStateToStr(rtc::PeerConnection::State s) {
     switch (s) {
@@ -245,16 +265,48 @@ static const char* WebRtcIceStateToStr(rtc::PeerConnection::IceState s) {
     }
 }
 
+static const char* CandidateTypeToStr(rtc::Candidate::Type t) {
+    switch (t) {
+        case rtc::Candidate::Type::Host: return "host";
+        case rtc::Candidate::Type::ServerReflexive: return "srflx";
+        case rtc::Candidate::Type::PeerReflexive: return "prflx";
+        case rtc::Candidate::Type::Relayed: return "relay";
+        default: return "unknown";
+    }
+}
+
+static std::string FormatIcePairSummary(rtc::Candidate::Type localType, rtc::Candidate::Type remoteType) {
+    const char* cls = "unknown";
+    if (localType == rtc::Candidate::Type::Relayed || remoteType == rtc::Candidate::Type::Relayed) {
+        cls = "TURN-relayed";
+    } else if (localType == rtc::Candidate::Type::ServerReflexive || remoteType == rtc::Candidate::Type::ServerReflexive ||
+               localType == rtc::Candidate::Type::PeerReflexive || remoteType == rtc::Candidate::Type::PeerReflexive) {
+        cls = "srflx";
+    } else if (localType == rtc::Candidate::Type::Host && remoteType == rtc::Candidate::Type::Host) {
+        cls = "host-to-host";
+    }
+    return std::string(cls) + "(" + CandidateTypeToStr(localType) + "->" + CandidateTypeToStr(remoteType) + ")";
+}
+
 static void CleanupWebRtcPeerConnection() {
     std::shared_ptr<rtc::DataChannel> dc;
+    std::shared_ptr<rtc::DataChannel> controlDc;
     std::shared_ptr<rtc::PeerConnection> pc;
     {
         std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+        g_WebRtcGeneration.fetch_add(1);
+        g_WebRtcControlOpen = false;
         dc = std::move(g_WebRtcProbeDc);
+        controlDc = std::move(g_WebRtcControlDc);
         pc = std::move(g_WebRtcPc);
         g_WebRtcSignalSend = nullptr;
+        g_WebRtcRole.clear();
+        g_WebRtcSelectedPairType = "unknown";
         g_WebRtcRemoteOfferApplied = false;
         g_WebRtcRemoteAnswerApplied = false;
+    }
+    if (controlDc) {
+        try { controlDc->close(); } catch (...) {}
     }
     if (dc) {
         try { dc->close(); } catch (...) {}
@@ -263,6 +315,63 @@ static void CleanupWebRtcPeerConnection() {
         try { pc->close(); } catch (...) {}
         GuptLog("[WebRTC] PeerConnection closed and cleaned up");
     }
+}
+
+static void SetupWebRtcControlDataChannel(
+    const std::shared_ptr<rtc::DataChannel>& dc,
+    uint64_t gen,
+    const std::string& localRole)
+{
+    if (!dc) return;
+    dc->onOpen([lbl = dc->label(), gen, localRole, dc]() {
+        {
+            std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+            if (gen != g_WebRtcGeneration.load() || g_WebRtcControlDc != dc) return;
+            g_WebRtcControlOpen = true;
+        }
+        GuptLog("[WebRTC] DataChannel OPEN: %s (role=%s, ordered=true, reliable=true)", lbl.c_str(), localRole.c_str());
+    });
+    dc->onClosed([lbl = dc->label(), gen, dc]() {
+        {
+            std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+            if (gen != g_WebRtcGeneration.load()) return;
+            if (g_WebRtcControlDc == dc) {
+                g_WebRtcControlOpen = false;
+                g_WebRtcControlDc.reset();
+            }
+        }
+        GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str());
+    });
+    dc->onError([lbl = dc->label(), gen](std::string err) {
+        if (gen != g_WebRtcGeneration.load()) return;
+        GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str());
+    });
+    dc->onMessage([gen, localRole](auto data) {
+        if (gen != g_WebRtcGeneration.load()) return;
+        if (!std::holds_alternative<rtc::binary>(data)) return;
+        const auto& bin = std::get<rtc::binary>(data);
+        if (bin.empty()) return;
+
+        std::vector<uint8_t> raw(bin.size());
+        std::memcpy(raw.data(), bin.data(), bin.size());
+        auto msgs = gupt::shared::DeserializeMessages(raw);
+        if (localRole == "host") {
+            std::function<void(gupt::shared::MessageType, const std::vector<uint8_t>&)> dispatcher;
+            {
+                std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                dispatcher = g_WebRtcHostControlDispatcher;
+            }
+            if (!dispatcher) return;
+            for (const auto& m : msgs) {
+                if (m.first == gupt::shared::MessageType::MouseEvent ||
+                    m.first == gupt::shared::MessageType::KeyboardEvent ||
+                    m.first == gupt::shared::MessageType::FrameAck ||
+                    m.first == gupt::shared::MessageType::EncryptedPayload) {
+                    dispatcher(m.first, m.second);
+                }
+            }
+        }
+    });
 }
 
 static void InitWebRtcPeerConnection(
@@ -277,18 +386,23 @@ static void InitWebRtcPeerConnection(
         cfg.iceServers.emplace_back("stun:stun.l.google.com:19302");
 
         auto pc = std::make_shared<rtc::PeerConnection>(cfg);
+        uint64_t gen = 0;
         {
             std::lock_guard<std::mutex> lk(g_WebRtcMtx);
             g_WebRtcPc = pc;
             g_WebRtcSignalSend = sendFn;
+            g_WebRtcRole = localRole;
+            g_WebRtcSelectedPairType = "unknown";
             g_WebRtcRemoteOfferApplied = false;
             g_WebRtcRemoteAnswerApplied = false;
+            gen = g_WebRtcGeneration.load();
         }
 
-        pc->onLocalDescription([localRole, sessionId](rtc::Description desc) {
+        pc->onLocalDescription([localRole, sessionId, gen](rtc::Description desc) {
             std::function<void(const std::vector<uint8_t>&)> sender;
             {
                 std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                if (gen != g_WebRtcGeneration.load()) return;
                 sender = g_WebRtcSignalSend;
             }
             if (!sender) return;
@@ -304,10 +418,11 @@ static void InitWebRtcPeerConnection(
             }
         });
 
-        pc->onLocalCandidate([localRole, sessionId](rtc::Candidate cand) {
+        pc->onLocalCandidate([localRole, sessionId, gen](rtc::Candidate cand) {
             std::function<void(const std::vector<uint8_t>&)> sender;
             {
                 std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                if (gen != g_WebRtcGeneration.load()) return;
                 sender = g_WebRtcSignalSend;
             }
             if (!sender) return;
@@ -318,12 +433,14 @@ static void InitWebRtcPeerConnection(
             if (!pkt.empty()) sender(pkt);
         });
 
-        pc->onStateChange([](rtc::PeerConnection::State state) {
+        pc->onStateChange([gen](rtc::PeerConnection::State state) {
+            if (gen != g_WebRtcGeneration.load()) return;
             g_WebRtcPcState = static_cast<int>(state);
             GuptLog("[WebRTC] PeerConnection state -> %s", WebRtcStateToStr(state));
         });
 
-        pc->onIceStateChange([](rtc::PeerConnection::IceState state) {
+        pc->onIceStateChange([gen](rtc::PeerConnection::IceState state) {
+            if (gen != g_WebRtcGeneration.load()) return;
             g_WebRtcIceState = static_cast<int>(state);
             GuptLog("[WebRTC] ICE state -> %s", WebRtcIceStateToStr(state));
             if (state == rtc::PeerConnection::IceState::Connected || state == rtc::PeerConnection::IceState::Completed) {
@@ -335,14 +452,22 @@ static void InitWebRtcPeerConnection(
                 if (pcCopy) {
                     rtc::Candidate localCand, remoteCand;
                     if (pcCopy->getSelectedCandidatePair(&localCand, &remoteCand)) {
-                        GuptLog("[WebRTC] Selected ICE pair: local=%s | remote=%s",
-                            localCand.candidate().c_str(), remoteCand.candidate().c_str());
+                        std::string pairSummary = FormatIcePairSummary(localCand.type(), remoteCand.type());
+                        {
+                            std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                            if (gen == g_WebRtcGeneration.load()) {
+                                g_WebRtcSelectedPairType = pairSummary;
+                            }
+                        }
+                        GuptLog("[WebRTC] Selected ICE pair: type=%s local=%s | remote=%s",
+                            pairSummary.c_str(), localCand.candidate().c_str(), remoteCand.candidate().c_str());
                     }
                 }
             }
         });
 
-        pc->onGatheringStateChange([](rtc::PeerConnection::GatheringState state) {
+        pc->onGatheringStateChange([gen](rtc::PeerConnection::GatheringState state) {
+            if (gen != g_WebRtcGeneration.load()) return;
             const char* gStr = "Unknown";
             switch (state) {
                 case rtc::PeerConnection::GatheringState::New: gStr = "New"; break;
@@ -352,26 +477,65 @@ static void InitWebRtcPeerConnection(
             GuptLog("[WebRTC] ICE gathering state -> %s", gStr);
         });
 
-        pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) {
+        pc->onDataChannel([gen, localRole](std::shared_ptr<rtc::DataChannel> dc) {
+            if (gen != g_WebRtcGeneration.load()) return;
             GuptLog("[WebRTC] Remote DataChannel received: %s", dc->label().c_str());
-            dc->onOpen([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel OPEN: %s", lbl.c_str()); });
-            dc->onClosed([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str()); });
-            dc->onError([lbl = dc->label()](std::string err) { GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str()); });
-            std::lock_guard<std::mutex> lk(g_WebRtcMtx);
-            g_WebRtcProbeDc = dc;
-        });
-
-        if (isOfferer) {
-            // Milestone C: create probe DataChannel so libdatachannel generates SCTP/DataChannel SDP Offer
-            auto dc = pc->createDataChannel("gupt-probe");
-            dc->onOpen([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel OPEN: %s", lbl.c_str()); });
-            dc->onClosed([lbl = dc->label()]() { GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str()); });
-            dc->onError([lbl = dc->label()](std::string err) { GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str()); });
-            {
+            if (dc->label() == "gupt-control") {
+                {
+                    std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                    g_WebRtcControlDc = dc;
+                }
+                SetupWebRtcControlDataChannel(dc, gen, localRole);
+                if (dc->isOpen()) {
+                    g_WebRtcControlOpen = true;
+                }
+            } else {
+                dc->onOpen([lbl = dc->label(), gen]() {
+                    if (gen != g_WebRtcGeneration.load()) return;
+                    GuptLog("[WebRTC] DataChannel OPEN: %s", lbl.c_str());
+                });
+                dc->onClosed([lbl = dc->label(), gen]() {
+                    if (gen != g_WebRtcGeneration.load()) return;
+                    GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str());
+                });
+                dc->onError([lbl = dc->label(), gen](std::string err) {
+                    if (gen != g_WebRtcGeneration.load()) return;
+                    GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str());
+                });
                 std::lock_guard<std::mutex> lk(g_WebRtcMtx);
                 g_WebRtcProbeDc = dc;
             }
-            GuptLog("[WebRTC] PeerConnection initialized as Offerer (role=%s, session=%s)", localRole.c_str(), sessionId.c_str());
+        });
+
+        if (isOfferer) {
+            // Milestone D: create reliable, ordered gupt-control DataChannel first (before SDP Offer generation)
+            rtc::DataChannelInit ctrlInit{};
+            ctrlInit.reliability.unordered = false;
+            ctrlInit.reliability.unreliable = false;
+            auto controlDc = pc->createDataChannel("gupt-control", ctrlInit);
+            SetupWebRtcControlDataChannel(controlDc, gen, localRole);
+
+            // Milestone C: keep probe DataChannel for compatibility
+            auto dc = pc->createDataChannel("gupt-probe");
+            dc->onOpen([lbl = dc->label(), gen]() {
+                if (gen != g_WebRtcGeneration.load()) return;
+                GuptLog("[WebRTC] DataChannel OPEN: %s", lbl.c_str());
+            });
+            dc->onClosed([lbl = dc->label(), gen]() {
+                if (gen != g_WebRtcGeneration.load()) return;
+                GuptLog("[WebRTC] DataChannel CLOSED: %s", lbl.c_str());
+            });
+            dc->onError([lbl = dc->label(), gen](std::string err) {
+                if (gen != g_WebRtcGeneration.load()) return;
+                GuptLog("[WebRTC] DataChannel ERROR (%s): %s", lbl.c_str(), err.c_str());
+            });
+
+            {
+                std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+                g_WebRtcControlDc = controlDc;
+                g_WebRtcProbeDc = dc;
+            }
+            GuptLog("[WebRTC] PeerConnection initialized as Offerer (role=%s, session=%s, gupt-control=ordered/reliable)", localRole.c_str(), sessionId.c_str());
         } else {
             GuptLog("[WebRTC] PeerConnection initialized as Answerer (role=%s, session=%s)", localRole.c_str(), sessionId.c_str());
         }
@@ -1115,17 +1279,63 @@ static void PushEv(std::vector<uint8_t> m) {
     g_EvCv.notify_one();
 }
 
+static bool SendControlPacket(gupt::shared::MessageType msgType, const std::vector<uint8_t>& pkt) {
+    bool isMouse = (msgType == gupt::shared::MessageType::MouseEvent);
+    bool isKbd = (msgType == gupt::shared::MessageType::KeyboardEvent);
+    bool isAck = (msgType == gupt::shared::MessageType::FrameAck);
+
+    if (g_WebRtcControlOpen.load()) {
+        std::shared_ptr<rtc::DataChannel> dc;
+        {
+            std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+            dc = g_WebRtcControlDc;
+        }
+        if (dc && dc->isOpen()) {
+            try {
+                if (dc->send(reinterpret_cast<const std::byte*>(pkt.data()), pkt.size())) {
+                    g_DiagCtrlWebRtcSent++;
+                    if (isMouse) g_DiagMouseWebRtcSent++;
+                    else if (isKbd) g_DiagKbdWebRtcSent++;
+                    else if (isAck) g_DiagAckWebRtcSent++;
+                    return true;
+                }
+            } catch (const std::exception& e) {
+                GuptLog("[WebRTC] gupt-control send failed, falling back to relay: %s", e.what());
+            } catch (...) {
+                GuptLog("[WebRTC] gupt-control send threw, falling back to relay");
+            }
+            g_DiagCtrlSendFail++;
+        }
+    }
+
+    bool sent = false;
+    if (g_UsingP2P && g_P2PTransport.IsConnected()) {
+        g_P2PTransport.Send(pkt.data(), pkt.size());
+        sent = true;
+    } else if (g_UsingRelay && g_Relay.connected) {
+        g_Relay.Send(pkt.data(), static_cast<uint32_t>(pkt.size()));
+        sent = true;
+    } else if (g_Client.IsConnected()) {
+        g_Client.SendRaw(pkt);
+        sent = true;
+    }
+
+    if (sent) {
+        g_DiagCtrlRelaySent++;
+        if (isMouse) g_DiagMouseRelaySent++;
+        else if (isKbd) g_DiagKbdRelaySent++;
+        else if (isAck) g_DiagAckRelaySent++;
+    } else {
+        g_DiagCtrlSendFail++;
+    }
+    return sent;
+}
+
 static void SendFrameAck(uint32_t frameNum) {
     gupt::shared::FrameAck ack = { frameNum };
     auto ackMsg = gupt::shared::SerializeMessage(gupt::shared::MessageType::FrameAck, ack);
     auto pkt = MaybeEncryptOutbound(std::move(ackMsg));
-    if (g_UsingP2P && g_P2PTransport.IsConnected()) {
-        g_P2PTransport.Send(pkt.data(), pkt.size());
-    } else if (g_UsingRelay && g_Relay.connected) {
-        g_Relay.Send(pkt.data(), static_cast<uint32_t>(pkt.size()));
-    } else if (g_Client.IsConnected()) {
-        g_Client.SendRaw(pkt);
-    }
+    SendControlPacket(gupt::shared::MessageType::FrameAck, pkt);
 }
 
 static void EvSenderLoop() {
@@ -1140,9 +1350,19 @@ static void EvSenderLoop() {
             m = std::move(g_EvQueue.front()); g_EvQueue.erase(g_EvQueue.begin());
         }
         if(g_IsConnected) {
+            gupt::shared::MessageType msgType = gupt::shared::MessageType::Heartbeat;
+            bool hasHeader = (m.size() >= sizeof(gupt::shared::MessageHeader));
+            if (hasHeader) {
+                const auto* hdr = reinterpret_cast<const gupt::shared::MessageHeader*>(m.data());
+                msgType = hdr->type;
+            }
             auto pkt = MaybeEncryptOutbound(std::move(m));
-            if(g_UsingP2P && g_P2PTransport.IsConnected()) g_P2PTransport.Send(pkt.data(), pkt.size());
-            else if(g_UsingRelay) g_Relay.Send(pkt.data(), (uint32_t)pkt.size()); else g_Client.SendRaw(pkt);
+            if (hasHeader && (msgType == gupt::shared::MessageType::MouseEvent || msgType == gupt::shared::MessageType::KeyboardEvent)) {
+                SendControlPacket(msgType, pkt);
+            } else {
+                if(g_UsingP2P && g_P2PTransport.IsConnected()) g_P2PTransport.Send(pkt.data(), pkt.size());
+                else if(g_UsingRelay) g_Relay.Send(pkt.data(), (uint32_t)pkt.size()); else g_Client.SendRaw(pkt);
+            }
         }
     }
 }
@@ -1371,7 +1591,8 @@ static void DispatchHostDataMessage(
     shared::MessageType t,
     const std::vector<uint8_t>& p,
     core::input::InputInjector& injector,
-    core::capture::ScreenCapturer& capturer)
+    core::capture::ScreenCapturer& capturer,
+    bool fromWebRtc = false)
 {
     if (t == shared::MessageType::EncryptedPayload) {
         std::vector<uint8_t> plain;
@@ -1381,7 +1602,7 @@ static void DispatchHostDataMessage(
         auto inner = shared::DeserializeMessages(plain);
         for (const auto& m : inner) {
             if (m.first != shared::MessageType::EncryptedPayload) {
-                DispatchHostDataMessage(m.first, m.second, injector, capturer);
+                DispatchHostDataMessage(m.first, m.second, injector, capturer, fromWebRtc);
             }
         }
         return;
@@ -1405,10 +1626,14 @@ static void DispatchHostDataMessage(
         return;
     } else if (t == shared::MessageType::MouseEvent) {
         if (p.size() >= sizeof(shared::MouseEvent)) {
+            if (fromWebRtc) g_DiagCtrlWebRtcRecv++;
+            else g_DiagCtrlRelayRecv++;
             injector.IngestMouseEvent(*reinterpret_cast<const shared::MouseEvent*>(p.data()));
         }
     } else if (t == shared::MessageType::KeyboardEvent) {
         if (p.size() >= sizeof(shared::KeyboardEvent)) {
+            if (fromWebRtc) g_DiagCtrlWebRtcRecv++;
+            else g_DiagCtrlRelayRecv++;
             injector.IngestKeyboardEvent(*reinterpret_cast<const shared::KeyboardEvent*>(p.data()));
         }
     } else if (t == shared::MessageType::RefreshRequest) {
@@ -1426,6 +1651,13 @@ static void DispatchHostDataMessage(
         }
     } else if (t == shared::MessageType::FrameAck) {
         if (p.size() >= sizeof(shared::FrameAck)) {
+            if (fromWebRtc) {
+                g_DiagCtrlWebRtcRecv++;
+                g_DiagAckWebRtcRecv++;
+            } else {
+                g_DiagCtrlRelayRecv++;
+                g_DiagAckRelayRecv++;
+            }
             const auto* ack = reinterpret_cast<const shared::FrameAck*>(p.data());
             g_HostLastAckedFrameNum = ack->frameNumber;
         }
@@ -1537,6 +1769,13 @@ static void RunHostMode() {
             DispatchHostDataMessage(msg.first, msg.second, injector, capturer);
         }
     });
+    {
+        std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+        g_WebRtcHostControlDispatcher = [&injector, &capturer](shared::MessageType t, const std::vector<uint8_t>& p) {
+            DispatchHostDataMessage(t, p, injector, capturer, true);
+        };
+    }
+
     std::string json = HttpGet("/register");
     g_CurrentSessionId = ExtractJsonField(json, "sessionId");
     g_HostSecret = ExtractJsonField(json, "hostSecret");
@@ -1696,19 +1935,47 @@ static void RunHostMode() {
                     sqSz = g_SendQueue.size();
                 }
                 std::string dcState = "none";
+                std::string ctrlDcState = "none";
+                std::string pairType = "unknown";
                 {
                     std::lock_guard<std::mutex> lk(g_WebRtcMtx);
                     if (g_WebRtcProbeDc) dcState = g_WebRtcProbeDc->isOpen() ? "open" : "closed/init";
+                    if (g_WebRtcControlDc) ctrlDcState = g_WebRtcControlDc->isOpen() ? "open" : "closed/init";
+                    pairType = g_WebRtcSelectedPairType;
                 }
-                GuptLog("[DIAG-HOST 6s] active=%d approved=%d cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s",
-                    g_SessionActive.load() ? 1 : 0, g_HostApproved.load() ? 1 : 0,
+                uint64_t cWSent = g_DiagCtrlWebRtcSent.exchange(0);
+                uint64_t cRSent = g_DiagCtrlRelaySent.exchange(0);
+                uint64_t cFail = g_DiagCtrlSendFail.exchange(0);
+                uint64_t cWRecv = g_DiagCtrlWebRtcRecv.exchange(0);
+                uint64_t cRRecv = g_DiagCtrlRelayRecv.exchange(0);
+                uint64_t kbdW = g_DiagKbdWebRtcSent.exchange(0);
+                uint64_t kbdR = g_DiagKbdRelaySent.exchange(0);
+                uint64_t mW = g_DiagMouseWebRtcSent.exchange(0);
+                uint64_t mR = g_DiagMouseRelaySent.exchange(0);
+                uint64_t ackW = g_DiagAckWebRtcSent.exchange(0);
+                uint64_t ackR = g_DiagAckRelaySent.exchange(0);
+                uint64_t ackWRecv = g_DiagAckWebRtcRecv.exchange(0);
+                uint64_t ackRRecv = g_DiagAckRelayRecv.exchange(0);
+                const char* ctrlTx = g_WebRtcControlOpen.load() ? "webrtc" : "relay";
+
+                const char* sessId = g_CurrentSessionId.empty() ? "none" : g_CurrentSessionId.c_str();
+                GuptLog("[DIAG-HOST 6s] session=%s active=%d approved=%d ctrlTx=%s ctrlDc=%s pair=%s cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s ctrlW=%llu/%llu ctrlR=%llu/%llu kbd=%llu/%llu mouse=%llu/%llu ack=%llu/%llu ackRecv=%llu/%llu ctrlFail=%llu",
+                    sessId, g_SessionActive.load() ? 1 : 0, g_HostApproved.load() ? 1 : 0,
+                    ctrlTx, ctrlDcState.c_str(), pairType.c_str(),
                     (unsigned long long)cap, (unsigned long long)sent, (unsigned long long)dropQ,
                     sent ? (bytes / 1024.0 / sent) : 0.0, maxB / 1024.0,
                     cap ? (encMs / (double)cap) : 0.0, sent ? (sendMs / (double)sent) : 0.0,
                     fqSz, sqSz, g_Relay.connected.load() ? 1 : 0,
                     WebRtcStateToStr(static_cast<rtc::PeerConnection::State>(g_WebRtcPcState.load())),
                     WebRtcIceStateToStr(static_cast<rtc::PeerConnection::IceState>(g_WebRtcIceState.load())),
-                    dcState.c_str());
+                    dcState.c_str(),
+                    (unsigned long long)cWSent, (unsigned long long)cWRecv,
+                    (unsigned long long)cRSent, (unsigned long long)cRRecv,
+                    (unsigned long long)kbdW, (unsigned long long)kbdR,
+                    (unsigned long long)mW, (unsigned long long)mR,
+                    (unsigned long long)ackW, (unsigned long long)ackR,
+                    (unsigned long long)ackWRecv, (unsigned long long)ackRRecv,
+                    (unsigned long long)cFail);
             }
             Sleep(2000);
         }
@@ -1858,6 +2125,10 @@ static void RunHostMode() {
         g_Relay.Send(disc.data(), static_cast<uint32_t>(disc.size()));
     }
     CleanupWebRtcPeerConnection();
+    {
+        std::lock_guard<std::mutex> lk(g_WebRtcMtx);
+        g_WebRtcHostControlDispatcher = nullptr;
+    }
     g_HostUiHwnd = NULL;
     g_SessionActive = false;
     g_HostApproved = false;

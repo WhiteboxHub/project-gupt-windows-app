@@ -114,10 +114,14 @@ let activeHostSecret = "";
 // ── Phase 2.2 Milestone C: WebRTC PeerConnection & SDP/ICE Signaling ─────────
 let webrtcPc = null;
 let webrtcDc = null;
+let webrtcControlDc = null;
+let webrtcGeneration = 0;
+let webrtcRole = null;
+let webrtcSelectedPairType = "unknown";
 let webrtcRemoteDescSet = false;
 let webrtcRemoteCandidateQueue = [];
 
-// Milestone C.1: 5-second Diagnostic Telemetry Counters (Diagnostic-only)
+// Milestone C.1 / D: 5-second Diagnostic Telemetry Counters (Diagnostic-only)
 let diagRecvFrames = 0;
 let diagRenderedFrames = 0;
 let diagDroppedFrames = 0;
@@ -125,6 +129,18 @@ let diagTotalBytes = 0;
 let diagMaxBytes = 0;
 let diagTotalDecodeMs = 0;
 let diagTotalRenderMs = 0;
+
+let diagCtrlWebRtcSent = 0;
+let diagCtrlRelaySent = 0;
+let diagCtrlSendFail = 0;
+let diagCtrlWebRtcRecv = 0;
+let diagCtrlRelayRecv = 0;
+let diagKbdWebRtcSent = 0;
+let diagKbdRelaySent = 0;
+let diagMouseWebRtcSent = 0;
+let diagMouseRelaySent = 0;
+let diagAckWebRtcSent = 0;
+let diagAckRelaySent = 0;
 
 const DIAG_MAX_BUFFER = 100;
 let diagLogQueue = [];
@@ -165,8 +181,15 @@ function diagLog(level, tag, message, flushImmediately = false) {
 diagLog("INFO", "Gupt-UI", `Initialized (RTCPeerConnection=${typeof RTCPeerConnection === "function"})`, true);
 
 function cleanupWebRtcPeerConnection() {
+  webrtcGeneration += 1;
   webrtcRemoteCandidateQueue = [];
   webrtcRemoteDescSet = false;
+  webrtcSelectedPairType = "unknown";
+  webrtcRole = null;
+  if (webrtcControlDc) {
+    try { webrtcControlDc.close(); } catch (e) {}
+    webrtcControlDc = null;
+  }
   if (webrtcDc) {
     try { webrtcDc.close(); } catch (e) {}
     webrtcDc = null;
@@ -176,6 +199,76 @@ function cleanupWebRtcPeerConnection() {
     webrtcPc = null;
     diagLog("INFO", "WebRTC", "PeerConnection closed and cleaned up", true);
   }
+}
+
+function classifyIcePairType(localType, remoteType) {
+  let cls = "unknown";
+  if (localType === "relay" || remoteType === "relay") cls = "TURN-relayed";
+  else if (localType === "srflx" || remoteType === "srflx" || localType === "prflx" || remoteType === "prflx") {
+    cls = "srflx";
+  } else if (localType === "host" && remoteType === "host") {
+    cls = "host-to-host";
+  }
+  return `${cls}(${localType || "unknown"}->${remoteType || "unknown"})`;
+}
+
+function setupControlDataChannel(ch, gen, localRole) {
+  ch.binaryType = "arraybuffer";
+  ch.onopen = () => {
+    if (gen !== webrtcGeneration) return;
+    diagLog("INFO", "WebRTC", `DataChannel OPEN: ${ch.label} (role=${localRole}, ordered=${ch.ordered})`, true);
+  };
+  ch.onclose = () => {
+    if (gen !== webrtcGeneration) return;
+    if (webrtcControlDc === ch) {
+      webrtcControlDc = null;
+    }
+    diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${ch.label}`, true);
+  };
+  ch.onerror = (err) => {
+    if (gen !== webrtcGeneration) return;
+    diagLog("ERROR", "WebRTC", `DataChannel ERROR (${ch.label}): ${err?.message || err}`, true);
+  };
+  ch.onmessage = async (event) => {
+    if (gen !== webrtcGeneration) return;
+    try {
+      let buf = event.data;
+      if (buf instanceof Blob) {
+        buf = await buf.arrayBuffer();
+      } else if (ArrayBuffer.isView(buf)) {
+        buf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      }
+      if (!(buf instanceof ArrayBuffer)) return;
+
+      const messages = decodeMessages(buf);
+      for (const msg of messages) {
+        if (localRole === "host") {
+          if (!hostApproved) {
+            continue;
+          }
+          if (msg.type === MessageType.MouseEvent) {
+            diagCtrlWebRtcRecv += 1;
+            injectHostMousePayload(msg.payload);
+          } else if (msg.type === MessageType.KeyboardEvent) {
+            diagCtrlWebRtcRecv += 1;
+            injectHostKeyboardPayload(msg.payload);
+          } else if (msg.type === MessageType.FrameAck) {
+            diagCtrlWebRtcRecv += 1;
+          }
+        } else if (localRole === "controller") {
+          if (
+            msg.type === MessageType.FrameAck ||
+            msg.type === MessageType.MouseEvent ||
+            msg.type === MessageType.KeyboardEvent
+          ) {
+            diagCtrlWebRtcRecv += 1;
+          }
+        }
+      }
+    } catch (err) {
+      diagLog("WARN", "WebRTC", `gupt-control onmessage decode error: ${err?.message || err}`);
+    }
+  };
 }
 
 async function flushWebRtcCandidateQueue() {
@@ -193,6 +286,8 @@ async function flushWebRtcCandidateQueue() {
 
 async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
   cleanupWebRtcPeerConnection();
+  const gen = webrtcGeneration;
+  webrtcRole = localRole;
   if (typeof RTCPeerConnection !== "function") {
     diagLog("ERROR", "WebRTC", "RTCPeerConnection is unavailable in this WebView runtime", true);
     return;
@@ -239,39 +334,90 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
   };
 
   webrtcPc.oniceconnectionstatechange = () => {
+    if (gen !== webrtcGeneration) return;
     const iceState = webrtcPc?.iceConnectionState;
     const lvl = iceState === "failed" ? "ERROR" : "INFO";
     diagLog(lvl, "WebRTC", `iceConnectionState -> ${iceState}`, iceState === "connected" || iceState === "failed");
     if (iceState === "connected" || iceState === "completed") {
       try {
         webrtcPc?.getStats?.().then((stats) => {
+          if (gen !== webrtcGeneration) return;
+          let selectedPairId = null;
           stats.forEach((report) => {
-            if (report.type === "candidate-pair" && report.state === "succeeded") {
-              const local = stats.get(report.localCandidateId);
-              const remote = stats.get(report.remoteCandidateId);
-              diagLog("INFO", "WebRTC", `Selected ICE pair: local=${local?.candidateType} remote=${remote?.candidateType} proto=${local?.protocol}`, true);
+            if (report.type === "transport" && report.selectedCandidatePairId) {
+              selectedPairId = report.selectedCandidatePairId;
             }
           });
+          let selectedReport = selectedPairId ? stats.get(selectedPairId) : null;
+          if (!selectedReport) {
+            stats.forEach((report) => {
+              if (!selectedReport && report.type === "candidate-pair" && report.nominated && report.state === "succeeded") {
+                selectedReport = report;
+              }
+            });
+          }
+          if (selectedReport) {
+            const local = stats.get(selectedReport.localCandidateId);
+            const remote = stats.get(selectedReport.remoteCandidateId);
+            const pairType = classifyIcePairType(local?.candidateType, remote?.candidateType);
+            webrtcSelectedPairType = pairType;
+            diagLog(
+              "INFO",
+              "WebRTC",
+              `Selected ICE pair: type=${pairType} local=${local?.candidateType} remote=${remote?.candidateType} proto=${local?.protocol}`,
+              true
+            );
+          }
         }).catch(() => {});
       } catch (e) {}
     }
   };
 
   webrtcPc.ondatachannel = (event) => {
-    webrtcDc = event.channel;
-    diagLog("INFO", "WebRTC", `Remote DataChannel received: ${webrtcDc.label}`, true);
-    webrtcDc.onopen = () => diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
-    webrtcDc.onclose = () => diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
-    webrtcDc.onerror = (err) => diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
+    if (gen !== webrtcGeneration) return;
+    const ch = event.channel;
+    diagLog("INFO", "WebRTC", `Remote DataChannel received: ${ch.label}`, true);
+    if (ch.label === "gupt-control") {
+      webrtcControlDc = ch;
+      setupControlDataChannel(ch, gen, localRole);
+    } else {
+      webrtcDc = ch;
+      webrtcDc.onopen = () => {
+        if (gen !== webrtcGeneration) return;
+        diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
+      };
+      webrtcDc.onclose = () => {
+        if (gen !== webrtcGeneration) return;
+        diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
+      };
+      webrtcDc.onerror = (err) => {
+        if (gen !== webrtcGeneration) return;
+        diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
+      };
+    }
   };
 
   if (isOfferer) {
     try {
       webrtcDc = webrtcPc.createDataChannel("gupt-probe");
       diagLog("INFO", "WebRTC", `Created DataChannel: ${webrtcDc.label}`, true);
-      webrtcDc.onopen = () => diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
-      webrtcDc.onclose = () => diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
-      webrtcDc.onerror = (err) => diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
+      webrtcDc.onopen = () => {
+        if (gen !== webrtcGeneration) return;
+        diagLog("INFO", "WebRTC", `DataChannel OPEN: ${webrtcDc?.label}`, true);
+      };
+      webrtcDc.onclose = () => {
+        if (gen !== webrtcGeneration) return;
+        diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${webrtcDc?.label}`, true);
+      };
+      webrtcDc.onerror = (err) => {
+        if (gen !== webrtcGeneration) return;
+        diagLog("ERROR", "WebRTC", `DataChannel ERROR (${webrtcDc?.label}): ${err?.message || err}`, true);
+      };
+
+      webrtcControlDc = webrtcPc.createDataChannel("gupt-control", { ordered: true });
+      diagLog("INFO", "WebRTC", `Created DataChannel: gupt-control (ordered=${webrtcControlDc.ordered})`, true);
+      setupControlDataChannel(webrtcControlDc, gen, localRole);
+
       const offer = await webrtcPc.createOffer();
       await webrtcPc.setLocalDescription(offer);
       if (relay?.readyState === WebSocket.OPEN) {
@@ -650,7 +796,7 @@ function handleClientMessage(event) {
       // Extract frame number immediately and ACK back to host with zero queue delay
       if (msg.payload.byteLength >= 4) {
         const frameNumber = new DataView(msg.payload.buffer, msg.payload.byteOffset, 4).getUint32(0, true);
-        sendInput(encodeFrameAck(frameNumber));
+        sendControlPacket("ack", encodeFrameAck(frameNumber));
       }
 
       // Preserve strict FIFO frame sequence with bounded queue to prevent latency buildup
@@ -726,6 +872,40 @@ function resolveHostApproval(approved) {
 approveHostBtn?.addEventListener("click", () => resolveHostApproval(true));
 rejectHostBtn?.addEventListener("click", () => resolveHostApproval(false));
 
+function injectHostMousePayload(payload) {
+  if (!window.__TAURI__ || !window.__TAURI__.core || payload.byteLength < 14) return;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const x = view.getFloat32(0, true);
+  const y = view.getFloat32(4, true);
+  const button = view.getUint8(8);
+  const isDown = view.getUint8(9) !== 0;
+  const wheelDelta = view.getInt32(10, true);
+  processMouseInjection({
+    x,
+    y,
+    button,
+    is_down: isDown,
+    isDown,
+    wheel_delta: wheelDelta,
+    wheelDelta,
+  });
+}
+
+function injectHostKeyboardPayload(payload) {
+  if (!window.__TAURI__ || !window.__TAURI__.core || payload.byteLength < 3) return;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const keycode = view.getUint16(0, true);
+  const isDown = view.getUint8(2) !== 0;
+  window.__TAURI__.core.invoke("inject_keyboard", {
+    keycode,
+    is_down: isDown,
+    isDown,
+  }).catch((err) => {
+    console.error(err);
+    reportError("host-inject-keyboard", err);
+  });
+}
+
 function handleHostMessage(event) {
   if (typeof event.data === "string") {
     try {
@@ -772,37 +952,11 @@ function handleHostMessage(event) {
         console.error("[WebRTC] Host signaling error:", err)
       );
     } else if (msg.type === MessageType.MouseEvent) {
-      if (window.__TAURI__ && window.__TAURI__.core) {
-        const view = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.byteLength);
-        const x = view.getFloat32(0, true);
-        const y = view.getFloat32(4, true);
-        const button = view.getUint8(8);
-        const isDown = view.getUint8(9) !== 0;
-        const wheelDelta = view.getInt32(10, true);
-        processMouseInjection({
-          x,
-          y,
-          button,
-          is_down: isDown,
-          isDown,
-          wheel_delta: wheelDelta,
-          wheelDelta,
-        });
-      }
+      diagCtrlRelayRecv += 1;
+      injectHostMousePayload(msg.payload);
     } else if (msg.type === MessageType.KeyboardEvent) {
-      if (window.__TAURI__ && window.__TAURI__.core) {
-        const view = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.byteLength);
-        const keycode = view.getUint16(0, true);
-        const isDown = view.getUint8(2) !== 0;
-        window.__TAURI__.core.invoke("inject_keyboard", {
-          keycode,
-          is_down: isDown,
-          isDown,
-        }).catch((err) => {
-          console.error(err);
-          reportError("host-inject-keyboard", err);
-        });
-      }
+      diagCtrlRelayRecv += 1;
+      injectHostKeyboardPayload(msg.payload);
     } else if (msg.type === MessageType.ClipboardText) {
       receiveClipboardText(msg.payload);
     }
@@ -883,13 +1037,44 @@ function sendInput(bytes) {
   if (relay?.readyState === WebSocket.OPEN) relay.send(bytes);
 }
 
+function sendControlPacket(kind, bytes) {
+  if (webrtcControlDc && webrtcControlDc.readyState === "open") {
+    try {
+      webrtcControlDc.send(bytes);
+      diagCtrlWebRtcSent += 1;
+      if (kind === "mouse") diagMouseWebRtcSent += 1;
+      else if (kind === "keyboard") diagKbdWebRtcSent += 1;
+      else if (kind === "ack") diagAckWebRtcSent += 1;
+      return true;
+    } catch (err) {
+      diagCtrlSendFail += 1;
+      diagLog("WARN", "WebRTC", `gupt-control send failed (${kind}), falling back to relay: ${err?.message || err}`);
+    }
+  }
+  if (relay?.readyState === WebSocket.OPEN) {
+    try {
+      relay.send(bytes);
+      diagCtrlRelaySent += 1;
+      if (kind === "mouse") diagMouseRelaySent += 1;
+      else if (kind === "keyboard") diagKbdRelaySent += 1;
+      else if (kind === "ack") diagAckRelaySent += 1;
+      return true;
+    } catch (err) {
+      diagCtrlSendFail += 1;
+      return false;
+    }
+  }
+  diagCtrlSendFail += 1;
+  return false;
+}
+
 let lastMouseTime = 0;
 canvas.addEventListener("mousemove", (event) => {
   const now = performance.now();
   if (now - lastMouseTime < 4) return;
   lastMouseTime = now;
   const pos = normalizedPosition(event);
-  if (pos) sendInput(encodeMouseMove(pos.x, pos.y));
+  if (pos) sendControlPacket("mouse", encodeMouseMove(pos.x, pos.y));
 });
 
 window.addEventListener("contextmenu", (event) => {
@@ -917,7 +1102,7 @@ canvas.addEventListener("mousedown", (event) => {
   const pos = normalizedPosition(event);
   if (pos) {
     const buttonId = event.button === 2 ? 1 : (event.button === 1 ? 2 : 0);
-    sendInput(encodeMouseButton(pos.x, pos.y, buttonId, true));
+    sendControlPacket("mouse", encodeMouseButton(pos.x, pos.y, buttonId, true));
   }
 });
 
@@ -927,7 +1112,7 @@ canvas.addEventListener("mouseup", (event) => {
   const pos = normalizedPosition(event);
   if (pos) {
     const buttonId = event.button === 2 ? 1 : (event.button === 1 ? 2 : 0);
-    sendInput(encodeMouseButton(pos.x, pos.y, buttonId, false));
+    sendControlPacket("mouse", encodeMouseButton(pos.x, pos.y, buttonId, false));
   }
 });
 
@@ -937,7 +1122,7 @@ canvas.addEventListener("wheel", (event) => {
   if (now - lastWheelTime < 16) return;
   lastWheelTime = now;
   const pos = normalizedPosition(event);
-  if (pos) sendInput(encodeMouseWheel(pos.x, pos.y, -Math.trunc(event.deltaY)));
+  if (pos) sendControlPacket("mouse", encodeMouseWheel(pos.x, pos.y, -Math.trunc(event.deltaY)));
   event.preventDefault();
 }, { passive: false });
 
@@ -947,7 +1132,7 @@ window.addEventListener("keydown", (event) => {
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
 
   const keycode = event.keyCode || event.which;
-  sendInput(encodeKeyboard(keycode, true));
+  sendControlPacket("keyboard", encodeKeyboard(keycode, true));
   event.preventDefault();
 });
 
@@ -957,7 +1142,7 @@ window.addEventListener("keyup", (event) => {
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
 
   const keycode = event.keyCode || event.which;
-  sendInput(encodeKeyboard(keycode, false));
+  sendControlPacket("keyboard", encodeKeyboard(keycode, false));
   event.preventDefault();
 });
 
@@ -1399,14 +1584,41 @@ setInterval(() => {
   diagTotalDecodeMs = 0;
   diagTotalRenderMs = 0;
 
+  const cWSent = diagCtrlWebRtcSent;
+  const cRSent = diagCtrlRelaySent;
+  const cFail = diagCtrlSendFail;
+  const cWRecv = diagCtrlWebRtcRecv;
+  const cRRecv = diagCtrlRelayRecv;
+  const kbdW = diagKbdWebRtcSent;
+  const kbdR = diagKbdRelaySent;
+  const mW = diagMouseWebRtcSent;
+  const mR = diagMouseRelaySent;
+  const ackW = diagAckWebRtcSent;
+  const ackR = diagAckRelaySent;
+
+  diagCtrlWebRtcSent = 0;
+  diagCtrlRelaySent = 0;
+  diagCtrlSendFail = 0;
+  diagCtrlWebRtcRecv = 0;
+  diagCtrlRelayRecv = 0;
+  diagKbdWebRtcSent = 0;
+  diagKbdRelaySent = 0;
+  diagMouseWebRtcSent = 0;
+  diagMouseRelaySent = 0;
+  diagAckWebRtcSent = 0;
+  diagAckRelaySent = 0;
+
+  const ctrlActive = webrtcControlDc?.readyState === "open" ? "webrtc" : "relay";
   const phase = isSessionConnected ? "connected" : (hostApproved ? "hosting" : (!viewer.hidden ? "connecting" : "idle"));
   diagLog(
     "INFO",
     "DIAG-CTRL 5s",
-    `phase=${phase} recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
+    `session=${activeSessionId || "none"} phase=${phase} ctrlTx=${ctrlActive} ctrlDc=${webrtcControlDc?.readyState || "none"} pair=${webrtcSelectedPairType} ` +
+      `recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
       `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
       `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
       `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
-      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"}`
+      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"} ` +
+      `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail}`
   );
 }, 5000);
