@@ -511,7 +511,6 @@ static void InitWebRtcPeerConnection(
             // Milestone D: create reliable, ordered gupt-control DataChannel first (before SDP Offer generation)
             rtc::DataChannelInit ctrlInit{};
             ctrlInit.reliability.unordered = false;
-            ctrlInit.reliability.unreliable = false;
             auto controlDc = pc->createDataChannel("gupt-control", ctrlInit);
             SetupWebRtcControlDataChannel(controlDc, gen, localRole);
 
