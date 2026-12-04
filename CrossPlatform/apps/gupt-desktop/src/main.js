@@ -1613,7 +1613,7 @@ setInterval(() => {
   diagLog(
     "INFO",
     "DIAG-CTRL 5s",
-    `session=${activeSessionId || "none"} phase=${phase} ctrlTx=${ctrlActive} ctrlDc=${webrtcControlDc?.readyState || "none"} pair=${webrtcSelectedPairType} ` +
+    `phase=${phase} ctrlTx=${ctrlActive} ctrlDc=${webrtcControlDc?.readyState || "none"} pair=${webrtcSelectedPairType} ` +
       `recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
       `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
       `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +

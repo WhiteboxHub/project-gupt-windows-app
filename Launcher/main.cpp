@@ -189,6 +189,9 @@ static std::atomic<bool> g_IsFullscreen{false};
 static std::atomic<bool> g_SessionActive{false};
 static std::atomic<bool> g_HostApproved{false};
 static std::atomic<bool> g_HostApprovalPending{false};
+static std::atomic<bool> g_HostExplicitDisconnect{false};
+static std::atomic<bool> g_RelayReconnecting{false};
+static std::atomic<bool> g_RelayThreadStarted{false};
 static HWND g_HostUiHwnd = NULL;
 static constexpr UINT WM_GUPT_HOST_APPROVAL = WM_APP + 1;
 
@@ -790,34 +793,70 @@ public:
     HINTERNET hRequest = NULL;
     HINTERNET hWS = NULL;
     std::atomic<bool> connected{false};
+    std::atomic<DWORD> lastError{0};
+    std::string lastReason = "none";
     std::mutex sendMtx;
     std::mutex stateMtx;
+
+    void SetDisconnectReason(DWORD err, const std::string& reason) {
+        lastError = err;
+        std::lock_guard<std::mutex> lk(stateMtx);
+        lastReason = reason;
+    }
+
+    std::string GetDisconnectReason() {
+        std::lock_guard<std::mutex> lk(stateMtx);
+        return lastReason;
+    }
 
     bool Open(const std::string& host, int port, const std::string& path, bool secure) {
         Close();
 
         std::lock_guard<std::mutex> lkSend(sendMtx);
         std::lock_guard<std::mutex> lk(stateMtx);
+        lastError = 0;
+        lastReason = "none";
         hSession = WinHttpOpen(L"Gupt/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if(!hSession) return false;
+        if(!hSession) {
+            lastError = GetLastError();
+            lastReason = "WinHttpOpen failed";
+            return false;
+        }
 
         WinHttpSetTimeouts(hSession, 5000, 5000, 8000, 8000);
 
         std::wstring wHost(host.begin(), host.end());
         hConnect = WinHttpConnect(hSession, wHost.c_str(), port, 0);
-        if(!hConnect) { CloseInternal(); return false; }
+        if(!hConnect) {
+            lastError = GetLastError();
+            lastReason = "WinHttpConnect failed";
+            CloseInternal();
+            return false;
+        }
 
         DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
         std::wstring wPath(path.begin(), path.end());
         hRequest = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-        if(!hRequest) { CloseInternal(); return false; }
+        if(!hRequest) {
+            lastError = GetLastError();
+            lastReason = "WinHttpOpenRequest failed";
+            CloseInternal();
+            return false;
+        }
 
         if(!WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0)) {
-            CloseInternal(); return false;
+            lastError = GetLastError();
+            lastReason = "WinHttpSetOption(UPGRADE_TO_WEB_SOCKET) failed";
+            CloseInternal();
+            return false;
         }
 
         if(WinHttpSendRequest(hRequest, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(hRequest, NULL)) {
             hWS = WinHttpWebSocketCompleteUpgrade(hRequest, NULL);
+            if (!hWS) {
+                lastError = GetLastError();
+                lastReason = "WinHttpWebSocketCompleteUpgrade failed";
+            }
             WinHttpCloseHandle(hRequest);
             hRequest = NULL;
 
@@ -827,6 +866,9 @@ public:
                 connected = true;
                 return true;
             }
+        } else {
+            lastError = GetLastError();
+            lastReason = "WinHttpSendRequest/ReceiveResponse failed";
         }
         CloseInternal();
         return false;
@@ -839,20 +881,27 @@ public:
         CloseInternal();
     }
 
-    void Abort() {
+    void Abort(const std::string& reason = "watchdog_abort") {
         connected = false;
-        std::lock_guard<std::mutex> lkSend(sendMtx);
+        // Close handles under stateMtx without blocking on sendMtx so stalled Send/Recv unblocks immediately
         std::lock_guard<std::mutex> lk(stateMtx);
+        lastReason = reason;
         CloseInternal();
     }
 
     bool Send(const void* data, uint32_t len) {
         if(!connected) return false;
         std::lock_guard<std::mutex> lk(sendMtx);
-        if(!connected || !hWS) return false;
-        DWORD r = WinHttpWebSocketSend(hWS, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, const_cast<void*>(data), len);
+        HINTERNET wsLocal = NULL;
+        {
+            std::lock_guard<std::mutex> lkState(stateMtx);
+            if(!connected || !hWS) return false;
+            wsLocal = hWS;
+        }
+        DWORD r = WinHttpWebSocketSend(wsLocal, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, const_cast<void*>(data), len);
         if(r != 0) {
             connected = false;
+            SetDisconnectReason(r, "WinHttpWebSocketSend binary failed");
             return false;
         }
         return true;
@@ -861,10 +910,16 @@ public:
     bool SendText(const std::string& text) {
         if(!connected) return false;
         std::lock_guard<std::mutex> lk(sendMtx);
-        if(!connected || !hWS) return false;
-        DWORD r = WinHttpWebSocketSend(hWS, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, const_cast<void*>(static_cast<const void*>(text.data())), static_cast<DWORD>(text.size()));
+        HINTERNET wsLocal = NULL;
+        {
+            std::lock_guard<std::mutex> lkState(stateMtx);
+            if(!connected || !hWS) return false;
+            wsLocal = hWS;
+        }
+        DWORD r = WinHttpWebSocketSend(wsLocal, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, const_cast<void*>(static_cast<const void*>(text.data())), static_cast<DWORD>(text.size()));
         if(r != 0) {
             connected = false;
+            SetDisconnectReason(r, "WinHttpWebSocketSend text failed");
             return false;
         }
         return true;
@@ -887,6 +942,11 @@ public:
             DWORD r = WinHttpWebSocketReceive(wsLocal, frag.data(), (DWORD)frag.size(), &read, &type);
             if(r != 0 || type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
                 connected = false;
+                if (r != 0) {
+                    SetDisconnectReason(r, "WinHttpWebSocketReceive failed");
+                } else {
+                    SetDisconnectReason(0, "WebSocket close frame received");
+                }
                 return {};
             }
             if(read > 0) {
@@ -1716,9 +1776,14 @@ static void HandleHostConnectRequest(
         g_HostLastRecvTick = GetTickCount64();
         shared::ConnectResponse ok = {true, "OK"};
         sendFn(shared::SerializeMessage(shared::MessageType::ConnectResponse, ok));
+        sendFn(MakeKeyExchangePacket());
         g_ForceFullScan = true;
         capturer.RequestKeyframe();
-        GuptLog("Host re-accepted active session %s on reconnect", g_CurrentSessionId.c_str());
+        if (isRelay) {
+            InitWebRtcPeerConnection("host", g_CurrentSessionId, true, sendFn);
+        }
+        GuptLog("[Session] Host re-accepted active session %s on controller reconnect (WebRTC renegotiation started=%d)",
+            g_CurrentSessionId.c_str(), isRelay ? 1 : 0);
         return;
     }
 
@@ -1799,80 +1864,120 @@ static void RunHostMode() {
 
     // Watchdog for idle/stalled relay socket
     std::thread([](){
-        while(true) {
+        while(g_AppRunning.load()) {
             Sleep(1000);
-            if(g_SessionActive) {
+            if(g_SessionActive && !g_RelayReconnecting.load()) {
                 uint64_t last = g_HostLastRecvTick.load();
-                // If P2P is actively connected and receiving packets, do not abort relay!
+                // If P2P or WebRTC control is actively connected, do not abort relay prematurely unless relay itself stalled >90s
                 if(g_UsingP2P && g_P2PTransport.IsConnected() && (GetTickCount64() - g_P2PTransport.GetLastPeerActivityTick() < 15000)) {
                     g_HostLastRecvTick = GetTickCount64();
-                } else if(g_UsingRelay && last > 0 && (GetTickCount64() - last > 90000)) {
+                } else if(g_UsingRelay && g_Relay.connected && last > 0 && (GetTickCount64() - last > 90000)) {
+                    GuptLog("[Relay-Host] Watchdog detected stalled relay socket (>90s without recv, session=%s); aborting for reconnect", g_CurrentSessionId.c_str());
                     g_HostLastRecvTick = 0;
-                    g_Relay.Abort();
+                    g_Relay.Abort("watchdog_90s_stall");
                 }
             }
         }
     }).detach();
 
-    // Dedicated Relay Receiver Thread: Secure authenticated session management
-    std::thread([rPath, &injector, &capturer]() {
-        
-        auto relaySend = [](const std::vector<uint8_t>& buf) {
-            g_Relay.Send(buf.data(), static_cast<uint32_t>(buf.size()));
-        };
-        while (true) {
-            if(!g_Relay.connected) {
-                g_SessionActive = false;
-                g_HostApproved = false;
-                g_HostApprovalPending = false;
-                CleanupWebRtcPeerConnection();
-                g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort == 443);
-                if(!g_Relay.connected) { Sleep(500); continue; }
-                if (!g_HostSecret.empty()) {
-                    SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
-                }
-                g_HostLastRecvTick = GetTickCount64();
-            }
-            auto d = g_Relay.Recv(); if(d.empty()){ continue; }
-            g_HostLastRecvTick = GetTickCount64();
-            auto msgs = shared::DeserializeMessages(d);
-            for(auto& msg : msgs) {
-                auto t = msg.first; auto& p = msg.second;
-                if(t == shared::MessageType::ConnectRequest) {
-                    HandleHostConnectRequest(p, true, capturer, relaySend);
-                }
-                else if(t == shared::MessageType::P2PCandidate) {
-                    if (!g_SessionActive.load() || !g_HostApproved.load()) continue;
-                    if(p.size() >= sizeof(shared::P2PCandidateMsg)) {
-                        auto c = reinterpret_cast<const shared::P2PCandidateMsg*>(p.data());
-                        core::network::NatEndpoint peerEp;
-                        peerEp.publicIp = c->publicIp;
-                        peerEp.publicPort = c->publicPort;
-                        peerEp.localIp = c->localIp;
-                        peerEp.localPort = c->localPort;
-                        std::thread([peerEp, &capturer]() {
-                            if(g_P2PTransport.PunchHole(peerEp, 8000)) {
-                                g_UsingP2P = true;
-                                g_ForceFullScan = true;
-                                capturer.RequestKeyframe();
-                            }
-                        }).detach();
+    // Dedicated Single Relay Receiver Thread: Safe lifecycle + bounded-backoff reconnect
+    if (!g_RelayThreadStarted.exchange(true)) {
+        std::thread([rPath, &injector, &capturer]() {
+            auto relaySend = [](const std::vector<uint8_t>& buf) {
+                g_Relay.Send(buf.data(), static_cast<uint32_t>(buf.size()));
+            };
+            int reconnectAttempt = 0;
+            while (g_AppRunning.load()) {
+                if(!g_Relay.connected) {
+                    if (!g_AppRunning.load()) {
+                        break;
+                    }
+                    g_RelayReconnecting = true;
+                    DWORD errCode = g_Relay.lastError.load();
+                    std::string reason = g_Relay.GetDisconnectReason();
+                    GuptLog("[Relay-Host] Relay disconnected (session=%s, active=%d, approved=%d, err=%lu, reason=%s). Keeping Host process alive; attempting reconnect...",
+                        g_CurrentSessionId.c_str(), g_SessionActive.load() ? 1 : 0, g_HostApproved.load() ? 1 : 0,
+                        static_cast<unsigned long>(errCode), reason.c_str());
+
+                    g_Relay.Close();
+                    reconnectAttempt += 1;
+                    int shift = (reconnectAttempt > 1) ? (reconnectAttempt - 1) : 0;
+                    if (shift > 4) shift = 4;
+                    DWORD backoffMs = static_cast<DWORD>(500 << shift);
+                    if (backoffMs > 8000) backoffMs = 8000;
+                    GuptLog("[Relay-Host] Reconnect attempt #%d (session=%s, backoff=%lums)...",
+                        reconnectAttempt, g_CurrentSessionId.c_str(), static_cast<unsigned long>(backoffMs));
+
+                    if (g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort == 443)) {
+                        if (!g_HostSecret.empty()) {
+                            SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
+                        }
+                        g_RelayReconnecting = false;
+                        g_HostLastRecvTick = GetTickCount64();
+                        GuptLog("[Relay-Host] Relay reconnected successfully (session=%s, attempt=%d, active=%d, approved=%d)",
+                            g_CurrentSessionId.c_str(), reconnectAttempt, g_SessionActive.load() ? 1 : 0, g_HostApproved.load() ? 1 : 0);
+                        reconnectAttempt = 0;
+                    } else {
+                        DWORD openErr = g_Relay.lastError.load();
+                        std::string openReason = g_Relay.GetDisconnectReason();
+                        GuptLog("[Relay-Host] Reconnect attempt #%d failed (err=%lu, reason=%s)",
+                            reconnectAttempt, static_cast<unsigned long>(openErr), openReason.c_str());
+                        for (DWORD slept = 0; slept < backoffMs && g_AppRunning.load(); slept += 100) {
+                            Sleep(100);
+                        }
+                        continue;
                     }
                 }
-                else if(t == shared::MessageType::Disconnect) {
-                    g_SessionActive = false;
-                    g_HostApproved = false;
-                    g_HostApprovalPending = false;
-                    g_UsingP2P = false;
-                    CleanupWebRtcPeerConnection();
-                    g_CryptoSession.Reset();
+                auto d = g_Relay.Recv();
+                if(d.empty()){
+                    if (!g_AppRunning.load()) break;
+                    continue;
                 }
-                else {
-                    DispatchHostDataMessage(t, p, injector, capturer);
+                g_HostLastRecvTick = GetTickCount64();
+                auto msgs = shared::DeserializeMessages(d);
+                for(auto& msg : msgs) {
+                    auto t = msg.first; auto& p = msg.second;
+                    if(t == shared::MessageType::ConnectRequest) {
+                        g_HostExplicitDisconnect = false;
+                        HandleHostConnectRequest(p, true, capturer, relaySend);
+                    }
+                    else if(t == shared::MessageType::P2PCandidate) {
+                        if (!g_SessionActive.load() || !g_HostApproved.load()) continue;
+                        if(p.size() >= sizeof(shared::P2PCandidateMsg)) {
+                            auto c = reinterpret_cast<const shared::P2PCandidateMsg*>(p.data());
+                            core::network::NatEndpoint peerEp;
+                            peerEp.publicIp = c->publicIp;
+                            peerEp.publicPort = c->publicPort;
+                            peerEp.localIp = c->localIp;
+                            peerEp.localPort = c->localPort;
+                            std::thread([peerEp, &capturer]() {
+                                if(g_P2PTransport.PunchHole(peerEp, 8000)) {
+                                    g_UsingP2P = true;
+                                    g_ForceFullScan = true;
+                                    capturer.RequestKeyframe();
+                                }
+                            }).detach();
+                        }
+                    }
+                    else if(t == shared::MessageType::Disconnect) {
+                        GuptLog("[Session] Explicit Disconnect received from controller (session=%s). Ending active session; Host process remains alive.",
+                            g_CurrentSessionId.c_str());
+                        g_SessionActive = false;
+                        g_HostApproved = false;
+                        g_HostApprovalPending = false;
+                        g_HostExplicitDisconnect = true;
+                        g_UsingP2P = false;
+                        CleanupWebRtcPeerConnection();
+                        g_CryptoSession.Reset();
+                    }
+                    else {
+                        DispatchHostDataMessage(t, p, injector, capturer);
+                    }
                 }
             }
-        }
-    }).detach();
+            GuptLog("[Relay-Host] Relay receiver thread exiting cleanly (g_AppRunning=0, session=%s)", g_CurrentSessionId.c_str());
+        }).detach();
+    }
 
     // LAN TCP Server
     core::network::TcpServer server(g_LanPort);
@@ -1958,8 +2063,9 @@ static void RunHostMode() {
                 const char* ctrlTx = g_WebRtcControlOpen.load() ? "webrtc" : "relay";
 
                 const char* sessId = g_CurrentSessionId.empty() ? "none" : g_CurrentSessionId.c_str();
-                GuptLog("[DIAG-HOST 6s] session=%s active=%d approved=%d ctrlTx=%s ctrlDc=%s pair=%s cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s ctrlW=%llu/%llu ctrlR=%llu/%llu kbd=%llu/%llu mouse=%llu/%llu ack=%llu/%llu ackRecv=%llu/%llu ctrlFail=%llu",
+                GuptLog("[DIAG-HOST 6s] session=%s active=%d approved=%d relayRec=%d ctrlTx=%s ctrlDc=%s pair=%s cap=%llu sent=%llu dropQ=%llu avgKB=%.1f maxKB=%.1f avgEncMs=%.1f avgSendMs=%.1f frameQ=%zu sendQ=%zu ws=%d pc=%s ice=%s dc=%s ctrlW=%llu/%llu ctrlR=%llu/%llu kbd=%llu/%llu mouse=%llu/%llu ack=%llu/%llu ackRecv=%llu/%llu ctrlFail=%llu",
                     sessId, g_SessionActive.load() ? 1 : 0, g_HostApproved.load() ? 1 : 0,
+                    g_RelayReconnecting.load() ? 1 : 0,
                     ctrlTx, ctrlDcState.c_str(), pairType.c_str(),
                     (unsigned long long)cap, (unsigned long long)sent, (unsigned long long)dropQ,
                     sent ? (bytes / 1024.0 / sent) : 0.0, maxB / 1024.0,
@@ -2002,6 +2108,7 @@ static void RunHostMode() {
                 }
                 if (approved) {
                     if (pending.isRelay) g_UsingRelay = true;
+                    g_HostExplicitDisconnect = false;
                     g_HostLastRecvTick = GetTickCount64();
                     shared::ConnectResponse res = {true, "OK"};
                     pending.sendFn(shared::SerializeMessage(shared::MessageType::ConnectResponse, res));
@@ -2037,6 +2144,12 @@ static void RunHostMode() {
                 auto s = shared::SerializeClipboardText(c);
                 PushOutbound(std::move(s), true);
             }
+        }
+        if (m == WM_CLOSE || m == WM_DESTROY || m == WM_ENDSESSION) {
+            GuptLog("[Session] Host UI window received exit message (msg=%u, session=%s); shutting down", m, g_CurrentSessionId.c_str());
+            g_AppRunning = false;
+            PostQuitMessage(0);
+            return 0;
         }
         return DefWindowProcA(hw, m, w, l);
     };
@@ -2109,20 +2222,26 @@ static void RunHostMode() {
         std::string hostMsg = "Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId + "\n\nClick OK to hide this window while hosting.";
         MessageBoxA(NULL, hostMsg.c_str(), "Gupt", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     }
-    // Keep hosting until the controller disconnects (do not kill an active session when OK is clicked)
-    while (g_AppRunning.load() && g_SessionActive.load()) {
+    // Keep Host process alive until explicit application exit (never exit on temporary relay disconnects)
+    while (g_AppRunning.load()) {
         MSG uiMsg;
         while (PeekMessageA(&uiMsg, NULL, 0, 0, PM_REMOVE)) {
-            if (uiMsg.message == WM_QUIT) break;
+            if (uiMsg.message == WM_QUIT) {
+                g_AppRunning = false;
+                break;
+            }
             TranslateMessage(&uiMsg);
             DispatchMessageA(&uiMsg);
         }
         Sleep(50);
     }
+    GuptLog("[Session] RunHostMode exiting (g_AppRunning=%d, g_SessionActive=%d, session=%s)",
+        g_AppRunning.load() ? 1 : 0, g_SessionActive.load() ? 1 : 0, g_CurrentSessionId.c_str());
     if (g_Relay.connected) {
         auto disc = shared::SerializeMessage(shared::MessageType::Disconnect, static_cast<uint8_t>(1));
         g_Relay.Send(disc.data(), static_cast<uint32_t>(disc.size()));
     }
+    g_Relay.Abort("host_app_exit");
     CleanupWebRtcPeerConnection();
     {
         std::lock_guard<std::mutex> lk(g_WebRtcMtx);
