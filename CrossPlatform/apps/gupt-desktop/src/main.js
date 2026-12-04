@@ -180,7 +180,12 @@ function diagLog(level, tag, message, flushImmediately = false) {
 
 diagLog("INFO", "Gupt-UI", `Initialized (RTCPeerConnection=${typeof RTCPeerConnection === "function"})`, true);
 
-function cleanupWebRtcPeerConnection() {
+function cleanupWebRtcPeerConnection(caller = "unknown") {
+  const prevPcState = webrtcPc?.connectionState || "none";
+  const prevIceState = webrtcPc?.iceConnectionState || "none";
+  const prevCtrlState = webrtcControlDc?.readyState || "none";
+  const hadPc = !!webrtcPc || !!webrtcControlDc || !!webrtcDc;
+
   webrtcGeneration += 1;
   webrtcRemoteCandidateQueue = [];
   webrtcRemoteDescSet = false;
@@ -197,7 +202,14 @@ function cleanupWebRtcPeerConnection() {
   if (webrtcPc) {
     try { webrtcPc.close(); } catch (e) {}
     webrtcPc = null;
-    diagLog("INFO", "WebRTC", "PeerConnection closed and cleaned up", true);
+  }
+  if (hadPc) {
+    diagLog(
+      "INFO",
+      "WebRTC",
+      `PeerConnection closed and cleaned up (caller=${caller}, session=${activeSessionId || "none"}, pc=${prevPcState}, ice=${prevIceState}, ctrlDc=${prevCtrlState})`,
+      true
+    );
   }
 }
 
@@ -285,7 +297,7 @@ async function flushWebRtcCandidateQueue() {
 }
 
 async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
-  cleanupWebRtcPeerConnection();
+  cleanupWebRtcPeerConnection("initWebRtcPeerConnection");
   const gen = webrtcGeneration;
   webrtcRole = localRole;
   if (typeof RTCPeerConnection !== "function") {
@@ -328,9 +340,13 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
   };
 
   webrtcPc.onconnectionstatechange = () => {
+    if (gen !== webrtcGeneration) return;
     const state = webrtcPc?.connectionState;
     const lvl = state === "failed" ? "ERROR" : "INFO";
-    diagLog(lvl, "WebRTC", `connectionState -> ${state}`, state === "connected" || state === "failed");
+    diagLog(lvl, "WebRTC", `connectionState -> ${state} (session=${sessionId})`, state === "connected" || state === "failed");
+    if (state === "failed") {
+      cleanupWebRtcPeerConnection("pc-connection-failed");
+    }
   };
 
   webrtcPc.oniceconnectionstatechange = () => {
@@ -524,7 +540,7 @@ clientModeBtn.addEventListener("click", () => setMode("client"));
 hostModeBtn.addEventListener("click", () => setMode("host"));
 connectBtn.addEventListener("click", startClient);
 startHostBtn.addEventListener("click", startHost);
-disconnectBtn.addEventListener("click", disconnect);
+disconnectBtn.addEventListener("click", () => disconnect("user-click"));
 viewModeSelect?.addEventListener("change", () => {
   viewMode = viewModeSelect.value;
   resizeCanvas();
@@ -591,6 +607,12 @@ async function startClient() {
     return;
   }
 
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    diagLog("INFO", "Relay-WS", "Cleared pending reconnect timer on startClient");
+  }
+  closeRelaySocket("start-client");
   intentionalDisconnect = false;
   isSessionConnected = false;
   relayAuthenticated = false;
@@ -608,6 +630,12 @@ async function startClient() {
 
 async function startHost() {
   try {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      diagLog("INFO", "Relay-WS", "Cleared pending reconnect timer on startHost");
+    }
+    closeRelaySocket("start-host");
     statusEl.textContent = "Registering host...";
     const register = await fetch(`${HTTP_BASE}/register`);
     if (!register.ok) {
@@ -652,6 +680,20 @@ async function startHost() {
   }
 }
 
+let relayGeneration = 0;
+
+function closeRelaySocket(reason = "replaced") {
+  if (!relay) return;
+  const old = relay;
+  relay = null;
+  relayGeneration += 1;
+  try {
+    old._guptStale = true;
+    old.close();
+    diagLog("INFO", "Relay-WS", `Closed previous relay socket (reason=${reason}, gen=${relayGeneration})`);
+  } catch (e) {}
+}
+
 function openRelay(role, session) {
   const ws = new WebSocket(`${RELAY_BASE}?role=${encodeURIComponent(role)}&session=${encodeURIComponent(session)}`);
   ws.binaryType = "arraybuffer";
@@ -659,40 +701,87 @@ function openRelay(role, session) {
 }
 
 function connectRelay(role, session) {
-  clearTimeout(reconnectTimer);
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    diagLog("INFO", "Relay-WS", `Cancelled pending reconnect timer before connectRelay (session=${session})`);
+  }
   relayAuthenticated = false;
-  relay?.close();
-  relay = openRelay(role, session);
+  closeRelaySocket(`connect-${role}-${session}`);
+  const gen = ++relayGeneration;
+  const ws = openRelay(role, session);
+  relay = ws;
+  diagLog("INFO", "Relay-WS", `Created relay socket (role=${role}, session=${session}, gen=${gen})`);
 
-  relay.addEventListener("open", () => {
+  const isOwnedSocket = (evName) => {
+    if (ws._guptStale || ws !== relay || gen !== relayGeneration || (activeSessionId && session !== activeSessionId)) {
+      diagLog(
+        "INFO",
+        "Relay-WS",
+        `Ignoring stale ${evName} event (role=${role}, socketSession=${session}, activeSession=${activeSessionId || "none"}, gen=${gen}/${relayGeneration})`
+      );
+      return false;
+    }
+    return true;
+  };
+
+  ws.addEventListener("open", () => {
+    if (!isOwnedSocket("open")) return;
     reconnectAttempts = 0;
-    diagLog("INFO", "Relay-WS", `WebSocket OPEN (role=${role}, session=${session})`, true);
+    diagLog("INFO", "Relay-WS", `WebSocket OPEN (role=${role}, session=${session}, gen=${gen})`, true);
     if (role === "host") {
       if (activeHostSecret) {
-        relay.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
+        ws.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
       }
       statusEl.textContent = `Hosting. Session ID: ${session}`;
     } else {
-      relay.send(encodeConnectRequest(session));
+      ws.send(encodeConnectRequest(session));
       streamStatus.textContent = "Waiting for host approval...";
     }
   });
 
-  relay.addEventListener("message", role === "client" ? handleClientMessage : handleHostMessage);
-  relay.addEventListener("close", (ev) => {
-    diagLog("WARN", "Relay-WS", `WebSocket CLOSED (role=${role}, session=${session}, code=${ev?.code}, reason=${ev?.reason || ""})`, true);
-    handleRelayClose(role, session);
+  ws.addEventListener("message", (event) => {
+    if (!isOwnedSocket("message")) return;
+    if (role === "client") handleClientMessage(event);
+    else handleHostMessage(event);
   });
-  relay.addEventListener("error", () => {
+  ws.addEventListener("close", (ev) => {
+    if (!isOwnedSocket("close")) return;
+    diagLog("WARN", "Relay-WS", `WebSocket CLOSED (role=${role}, session=${session}, code=${ev?.code}, reason=${ev?.reason || ""})`, true);
+    handleRelayClose(role, session, ws, gen);
+  });
+  ws.addEventListener("error", () => {
+    if (!isOwnedSocket("error")) return;
     diagLog("ERROR", "Relay-WS", `WebSocket ERROR (role=${role}, session=${session})`, true);
     reportError(`${role}-relay`, `Relay websocket error for session ${session}`);
   });
 }
 
-function handleRelayClose(role, session) {
+function handleRelayClose(role, session, closedWs = null, closedGen = null) {
+  if (
+    (closedWs && (closedWs._guptStale || closedWs !== relay)) ||
+    (closedGen !== null && closedGen !== relayGeneration) ||
+    (activeSessionId && session !== activeSessionId)
+  ) {
+    diagLog("INFO", "Relay-WS", `Ignoring stale handleRelayClose (role=${role}, socketSession=${session}, activeSession=${activeSessionId || "none"})`);
+    return;
+  }
+
   isSessionConnected = false;
   relayAuthenticated = false;
-  cleanupWebRtcPeerConnection();
+
+  const pcState = webrtcPc?.connectionState || "none";
+  if (webrtcPc && pcState === "connected") {
+    diagLog(
+      "INFO",
+      "WebRTC",
+      `Preserving connected PeerConnection during temporary relay close (session=${session}, ctrlDc=${webrtcControlDc?.readyState || "none"})`,
+      true
+    );
+  } else if (webrtcPc) {
+    cleanupWebRtcPeerConnection("relay-close-nonconnected");
+  }
+
   if (role === "host") {
     hostApproved = false;
     hostApprovalPending = false;
@@ -705,6 +794,10 @@ function handleRelayClose(role, session) {
     return;
   }
 
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   reconnectAttempts += 1;
   // Session persistence: keep reconnecting indefinitely so sessions survive Wi-Fi blips during interviews
   const delay = Math.min(1000 + (reconnectAttempts % 10) * 300, 3000);
@@ -713,7 +806,15 @@ function handleRelayClose(role, session) {
   } else {
     streamStatus.textContent = `Connection lost. Reconnecting (attempt ${reconnectAttempts})...`;
   }
-  reconnectTimer = setTimeout(() => connectRelay(role, session), delay);
+  diagLog("INFO", "Relay-WS", `Scheduling reconnect timer (role=${role}, session=${session}, attempt=${reconnectAttempts}, delayMs=${delay})`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (intentionalDisconnect || (activeSessionId && session !== activeSessionId)) {
+      diagLog("INFO", "Relay-WS", `Skipped stale reconnect timer execution (session=${session}, activeSession=${activeSessionId || "none"})`);
+      return;
+    }
+    connectRelay(role, session);
+  }, delay);
 }
 
 let pendingFrames = [];
@@ -768,7 +869,8 @@ function handleClientMessage(event) {
       if (!accepted) {
         statusEl.textContent = "Host denied connection or session is busy.";
         clearCanvas("Connection denied by host.");
-        setTimeout(() => disconnect(), 2000);
+        cleanupWebRtcPeerConnection("connect-denied");
+        setTimeout(() => disconnect("connect-denied"), 2000);
       } else {
         lastFrameReceivedAt = Date.now();
         if (freezeBanner) freezeBanner.hidden = true;
@@ -863,7 +965,7 @@ function resolveHostApproval(approved) {
   } else {
     hostApproved = false;
     hostActive = false;
-    cleanupWebRtcPeerConnection();
+    cleanupWebRtcPeerConnection("host-rejected");
     relay?.send(encodeConnectResponse(false, "Rejected by host"));
     statusMsg.textContent = `Connection rejected. Session ID: ${activeSessionId}`;
   }
@@ -937,7 +1039,7 @@ function handleHostMessage(event) {
       hostApproved = false;
       hostApprovalPending = false;
       hostActive = false;
-      cleanupWebRtcPeerConnection();
+      cleanupWebRtcPeerConnection("host-peer-disconnect");
       if (hostApprovalModal) hostApprovalModal.hidden = true;
       statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId}`;
     } else if (!hostApproved) {
@@ -1227,13 +1329,10 @@ function disconnect(reason = "") {
 
   // 2. Stop host streaming & cleanup WebRTC if active
   stopHostStreaming();
-  cleanupWebRtcPeerConnection();
+  cleanupWebRtcPeerConnection(`disconnect:${reason || "user"}`);
 
   // 3. Cleanly terminate WebSocket relay
-  if (relay) {
-    relay.close();
-    relay = null;
-  }
+  closeRelaySocket(`disconnect:${reason || "user"}`);
 
   // 4. Reset session state
   activeSessionId = "";
