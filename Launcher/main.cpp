@@ -1855,7 +1855,7 @@ static void RunHostMode() {
     // Auto-copy Session ID to clipboard for immediate convenience
     SafeSetClipboardText(g_CurrentSessionId);
 
-    std::string rPath = "/relay?role=host&session=" + g_CurrentSessionId;
+    std::string rPath = "/relay-v2?role=host&session=" + g_CurrentSessionId;
     if (g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort == 443)) {
         if (!g_HostSecret.empty()) {
             SendRelayAuth("host", g_CurrentSessionId, g_HostSecret);
@@ -2596,7 +2596,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 CoInitializeEx(0, COINIT_MULTITHREADED);
                 SetWindowTextA(hWnd, "Gupt - Connecting...");
                 std::string session = g_HostIp;
-                std::string rp="/relay?role=client&session=" + session;
+                std::string rp="/relay-v2?role=client&session=" + session;
                 bool isRelaySession = (session.length() == 8 && session.find('.') == std::string::npos);
                 std::string actualIp = isRelaySession ? "" : DecodeIP(session);
                 bool isLocalIp = (!actualIp.empty() && (actualIp.rfind("192.168.", 0) == 0 || actualIp.rfind("10.", 0) == 0 || actualIp.rfind("172.", 0) == 0));

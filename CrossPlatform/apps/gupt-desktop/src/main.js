@@ -22,7 +22,7 @@ import {
 
 const SIGNALING_HOST = "gupt-signal-server-560359652969.us-central1.run.app";
 const HTTP_BASE = `https://${SIGNALING_HOST}`;
-const RELAY_BASE = `wss://${SIGNALING_HOST}/relay`;
+const RELAY_BASE = `wss://${SIGNALING_HOST}/relay-v2`;
 const FRAME_INTERVAL_MS = 25; // ~40 FPS - fluid and responsive
 const JPEG_QUALITY = 0.76; // Crisp text clarity while reducing frame size by ~60%
 const MAX_RELAY_BUFFER_BYTES = 64_000; // Drop frames when socket buffer exceeds 64KB to guarantee ZERO latency buildup

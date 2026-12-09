@@ -67,34 +67,41 @@ async function run() {
     assert.ok(expiresInMs > 0);
     origLog("  -> /register generates 8-char sessionId and 256-bit hostSecret (no PIN): PASSED");
 
+    // 1b. Deprecated /relay path is rejected immediately with 404 (prevents legacy client reconnect loops)
+    await assert.rejects(
+      () => connectWs(`${wsBase}/relay?role=host&session=${sessionId}`),
+      /Unexpected server response: 404/
+    );
+    origLog("  -> Legacy /relay path rejected with 404: PASSED");
+
     // 2. Unknown session is rejected
-    const wsUnknown = await connectWs(`${wsBase}/relay?role=host&session=deadbeef`);
+    const wsUnknown = await connectWs(`${wsBase}/relay-v2?role=host&session=deadbeef`);
     const closeUnknown = await waitForClose(wsUnknown);
     assert.strictEqual(closeUnknown.code, 1008);
     origLog("  -> Unknown session rejected (1008): PASSED");
 
     // 3. Binary message before auth is rejected
-    const wsPreBin = await connectWs(`${wsBase}/relay?role=host&session=${sessionId}`);
+    const wsPreBin = await connectWs(`${wsBase}/relay-v2?role=host&session=${sessionId}`);
     wsPreBin.send(Buffer.from([1, 0, 0, 0, 0]));
     const closePreBin = await waitForClose(wsPreBin);
     assert.strictEqual(closePreBin.code, 1008);
     origLog("  -> Binary message before relay_auth rejected: PASSED");
 
     // 4. Invalid Host credential is rejected
-    const wsBadHost = await connectWs(`${wsBase}/relay?role=host&session=${sessionId}`);
+    const wsBadHost = await connectWs(`${wsBase}/relay-v2?role=host&session=${sessionId}`);
     wsBadHost.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId, hostSecret: "wrong_secret" }));
     const closeBadHost = await waitForClose(wsBadHost);
     assert.strictEqual(closeBadHost.code, 1008);
     origLog("  -> Invalid Host credential rejected: PASSED");
 
     // 5. Valid Host authenticates and unauthorized peer CANNOT replace it
-    const wsHost = await connectWs(`${wsBase}/relay?role=host&session=${sessionId}`);
+    const wsHost = await connectWs(`${wsBase}/relay-v2?role=host&session=${sessionId}`);
     wsHost.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId, hostSecret }));
     const hostAuthAck = await waitForMessage(wsHost);
     assert.strictEqual(hostAuthAck.isBinary, false);
     assert.strictEqual(JSON.parse(hostAuthAck.data.toString()).type, "relay_auth_ok");
 
-    const wsHijackHost = await connectWs(`${wsBase}/relay?role=host&session=${sessionId}`);
+    const wsHijackHost = await connectWs(`${wsBase}/relay-v2?role=host&session=${sessionId}`);
     wsHijackHost.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId, hostSecret: "attacker_secret" }));
     const closeHijack = await waitForClose(wsHijackHost);
     assert.strictEqual(closeHijack.code, 1008);
@@ -102,7 +109,7 @@ async function run() {
     origLog("  -> Unauthorized peer cannot replace authenticated Host: PASSED");
 
     // 6. Controller authenticates with sessionId (no PIN required)
-    const wsClient = await connectWs(`${wsBase}/relay?role=client&session=${sessionId}`);
+    const wsClient = await connectWs(`${wsBase}/relay-v2?role=client&session=${sessionId}`);
     wsClient.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId }));
     const clientAuthAck = await waitForMessage(wsClient);
     assert.strictEqual(JSON.parse(clientAuthAck.data.toString()).type, "relay_auth_ok");
@@ -121,11 +128,11 @@ async function run() {
     const reg2 = await httpGetJson(baseUrl, "/register");
     const s2 = reg2.json.sessionId;
     for (let i = 0; i < 5; i++) {
-      const w = await connectWs(`${wsBase}/relay?role=host&session=${s2}`);
+      const w = await connectWs(`${wsBase}/relay-v2?role=host&session=${s2}`);
       w.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: s2, hostSecret: "bad_secret" }));
       await waitForClose(w);
     }
-    const wsLocked = await connectWs(`${wsBase}/relay?role=host&session=${s2}`);
+    const wsLocked = await connectWs(`${wsBase}/relay-v2?role=host&session=${s2}`);
     const closeLocked = await waitForClose(wsLocked);
     assert.strictEqual(closeLocked.code, 1008);
     assert.match(closeLocked.reason, /Too many failed/);
@@ -135,7 +142,7 @@ async function run() {
     const reg3 = await httpGetJson(baseUrl, "/register");
     const s3 = reg3.json.sessionId;
     sessions.get(s3).expiresAt = Date.now() - 1000;
-    const wsExp = await connectWs(`${wsBase}/relay?role=host&session=${s3}`);
+    const wsExp = await connectWs(`${wsBase}/relay-v2?role=host&session=${s3}`);
     const closeExp = await waitForClose(wsExp);
     assert.strictEqual(closeExp.code, 1008);
     assert.strictEqual(sessions.has(s3), false);

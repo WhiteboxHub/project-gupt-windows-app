@@ -185,7 +185,7 @@ const server = http.createServer((req, res) => {
       return;
     }
     const proto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
-    const wsUrl = \`\${proto}//\${window.location.host}/relay?role=client&session=\${sessionId}\`;
+    const wsUrl = \`\${proto}//\${window.location.host}/relay-v2?role=client&session=\${sessionId}\`;
     setStatus('Connecting to Relay...', '');
 
     ws = new WebSocket(wsUrl);
@@ -503,10 +503,13 @@ const relayWss     = new WebSocket.Server({ noServer: true, maxPayload: 16 * 102
 // Route upgrades based on path
 server.on('upgrade', (request, socket, head) => {
     const pathname = url.parse(request.url).pathname;
-    if (pathname === '/relay') {
+    if (pathname === '/relay-v2') {
         relayWss.handleUpgrade(request, socket, head, (ws) => {
             relayWss.emit('connection', ws, request);
         });
+    } else if (pathname === '/relay') {
+        socket.write('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        socket.destroy();
     } else {
         signalingWss.handleUpgrade(request, socket, head, (ws) => {
             signalingWss.emit('connection', ws, request);
