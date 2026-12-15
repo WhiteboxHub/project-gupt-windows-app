@@ -1,0 +1,79 @@
+name: Build macOS Gupt.dmg
+
+on:
+  push:
+    branches: [ main, feature_gupt, Jt_dev, jatin_dev, sai_dev ]
+    paths:
+      - "CrossPlatform/**"
+      - "SignalingServer/**"
+      - "test/**"
+      - ".github/workflows/build-macos.yml"
+  pull_request:
+    branches: [ main, feature_gupt ]
+    paths:
+      - "CrossPlatform/**"
+      - "SignalingServer/**"
+      - "test/**"
+      - ".github/workflows/build-macos.yml"
+  workflow_dispatch:
+
+jobs:
+  build-and-test-macos:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            CrossPlatform
+            CrossPlatform/apps/gupt-desktop/src-tauri
+
+      - name: Install SignalingServer Dependencies
+        working-directory: SignalingServer
+        run: npm ci
+
+      - name: Install Desktop App Dependencies
+        working-directory: CrossPlatform/apps/gupt-desktop
+        run: npm ci
+
+      - name: Run Node.js Relay & macOS Lifecycle Tests
+        run: |
+          node test/test_relay_auth.js
+          node test/test_macos_host_lifecycle.js
+          node test/test_macos_relay_lifecycle_f2.js
+          node test/test_mac_to_mac_relay_e2e.js
+          node test/test_webrtc_control_channel.js
+          node test/test_webrtc_signaling_state.js
+
+      - name: Run Rust Core Tests (gupt-core)
+        working-directory: CrossPlatform
+        run: cargo test --verbose
+
+      - name: Run Tauri Shell Rust Tests (gupt-desktop)
+        working-directory: CrossPlatform/apps/gupt-desktop/src-tauri
+        run: cargo test --verbose
+
+      - name: Build Tauri macOS App & DMG
+        working-directory: CrossPlatform/apps/gupt-desktop
+        run: npm run tauri -- build
+
+      - name: Upload macOS DMG & App Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gupt-macOS-Installer
+          path: |
+            CrossPlatform/apps/gupt-desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            CrossPlatform/apps/gupt-desktop/src-tauri/target/release/bundle/macos/Gupt.app
+          if-no-files-found: error

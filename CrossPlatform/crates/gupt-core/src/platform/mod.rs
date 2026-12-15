@@ -1,7 +1,8 @@
 use crate::types::{DesktopFrame, InputEvent};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub mod macos;
+pub mod macos_input;
 #[cfg(target_os = "windows")]
 mod windows;
 

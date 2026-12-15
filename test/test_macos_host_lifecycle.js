@@ -155,13 +155,18 @@ h.onRelayMessage(encodeMouseMove(0.2, 0.2));
 assert.strictEqual(h.injectedMouse, 1);
 
 // 7. Reconnect starts with approval reset
-h.onRelayMessage(encodeConnectRequest("a1b2c3d4", "123456"));
+h.onRelayMessage(encodeConnectRequest("a1b2c3d4"));
 h.resolveApproval(true);
 assert.strictEqual(h.hostApproved, true);
 h.onRelayClose();
 assert.strictEqual(h.hostApproved, false);
 assert.strictEqual(h.hostActive, false);
 assert.strictEqual(h.relayAuthenticated, false);
+
+// 8. ConnectRequest without explicit PIN argument works cleanly (no PIN required)
+const reqDefaultToken = decodeMessages(encodeConnectRequest("a1b2c3d4"));
+assert.strictEqual(reqDefaultToken.length, 1);
+assert.strictEqual(reqDefaultToken[0].type, MessageType.ConnectRequest);
 
 console.log("[SUCCESS] All macOS Host Lifecycle & Input Gate tests passed!");
 

@@ -16,6 +16,7 @@ enigo = "0.6.1"
 lazy_static = "1.5.0"
 core-graphics = "0.25.0"
 base64 = "0.22.1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [features]
 default = ["custom-protocol"]

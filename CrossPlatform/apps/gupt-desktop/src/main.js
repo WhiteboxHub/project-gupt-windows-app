@@ -151,7 +151,7 @@ function flushDiagLogs() {
   if (diagLogQueue.length === 0) return;
   const batch = diagLogQueue.splice(0, diagLogQueue.length);
   if (window.__TAURI__?.core?.invoke) {
-    window.__TAURI__.core.invoke("append_diag_logs", { entries: batch }).catch(() => {});
+    window.__TAURI__.core.invoke("append_diag_logs", { entries: batch }).catch(() => { });
   }
 }
 
@@ -192,15 +192,15 @@ function cleanupWebRtcPeerConnection(caller = "unknown") {
   webrtcSelectedPairType = "unknown";
   webrtcRole = null;
   if (webrtcControlDc) {
-    try { webrtcControlDc.close(); } catch (e) {}
+    try { webrtcControlDc.close(); } catch (e) { }
     webrtcControlDc = null;
   }
   if (webrtcDc) {
-    try { webrtcDc.close(); } catch (e) {}
+    try { webrtcDc.close(); } catch (e) { }
     webrtcDc = null;
   }
   if (webrtcPc) {
-    try { webrtcPc.close(); } catch (e) {}
+    try { webrtcPc.close(); } catch (e) { }
     webrtcPc = null;
   }
   if (hadPc) {
@@ -384,8 +384,8 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
               true
             );
           }
-        }).catch(() => {});
-      } catch (e) {}
+        }).catch(() => { });
+      } catch (e) { }
     }
   };
 
@@ -524,6 +524,7 @@ let drawX = 0;
 let drawY = 0;
 let hostCapture = null;
 let hostCanvas = null;
+let useNativeMacCapture = false;
 let intentionalDisconnect = false;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
@@ -649,34 +650,57 @@ async function startHost() {
     hostApprovalPending = false;
     relayAuthenticated = false;
     intentionalDisconnect = false;
+    useNativeMacCapture = false;
+    hostCapture = null;
 
-    hostCapture = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        cursor: "always",
-        frameRate: { ideal: 60, max: 60 },
-        width: { ideal: 2560, max: 3840 },
-        height: { ideal: 1600, max: 2160 }
-      },
-      audio: false,
-    });
-    const track = hostCapture.getVideoTracks()[0];
-    if (track) {
-      track.onended = () => {
-        statusMsg.textContent = "Screen sharing stopped.";
-        hostApproved = false;
-        stopHostStreaming();
-      };
+    const caps = window.__TAURI__?.core?.invoke
+      ? await window.__TAURI__.core.invoke("platform_capabilities").catch(() => null)
+      : null;
+
+    if (caps?.os_name === "macos" && window.__TAURI__?.core?.invoke) {
+      let perms = await window.__TAURI__.core.invoke("check_macos_permissions").catch(() => null);
+      if (perms && (!perms.screen_recording || !perms.accessibility)) {
+        perms = await window.__TAURI__.core.invoke("request_macos_permissions").catch(() => perms);
+      }
+      if (perms && !perms.screen_recording) {
+        throw new Error(
+          "Mac Screen Recording permission is required. Enable Gupt in System Settings -> Privacy & Security -> Screen Recording."
+        );
+      }
+      if (perms && !perms.accessibility) {
+        diagLog("WARN", "MacHost", "Accessibility permission not granted yet; remote mouse/keyboard control will be ignored until enabled.", true);
+      }
+      useNativeMacCapture = true;
+      diagLog("INFO", "MacHost", "Using native macOS CoreGraphics screen capture", true);
+    } else {
+      hostCapture = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          cursor: "always",
+          frameRate: { ideal: 60, max: 60 },
+          width: { ideal: 2560, max: 3840 },
+          height: { ideal: 1600, max: 2160 }
+        },
+        audio: false,
+      });
+      const track = hostCapture.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          statusMsg.textContent = "Screen sharing stopped.";
+          hostApproved = false;
+          stopHostStreaming();
+        };
+      }
+      hostCanvas = typeof OffscreenCanvas !== "undefined"
+        ? new OffscreenCanvas(1920, 1080)
+        : document.createElement("canvas");
     }
-    hostCanvas = typeof OffscreenCanvas !== "undefined"
-      ? new OffscreenCanvas(1920, 1080)
-      : document.createElement("canvas");
 
     statusEl.textContent = `Session ID: ${sessionId}`;
     connectRelay("host", sessionId);
   } catch (err) {
     console.error("Host Error:", err);
     reportError("host-start", err);
-    statusEl.textContent = `Host Error: Screen sharing blocked or unsupported (${err.message}). Try opening in Chrome.`;
+    statusEl.textContent = `Host Error: ${err.message}`;
   }
 }
 
@@ -691,7 +715,7 @@ function closeRelaySocket(reason = "replaced") {
     old._guptStale = true;
     old.close();
     diagLog("INFO", "Relay-WS", `Closed previous relay socket (reason=${reason}, gen=${relayGeneration})`);
-  } catch (e) {}
+  } catch (e) { }
 }
 
 function openRelay(role, session) {
@@ -733,10 +757,10 @@ function connectRelay(role, session) {
       if (activeHostSecret) {
         ws.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
       }
-      statusEl.textContent = `Hosting. Session ID: ${session}`;
+      statusEl.textContent = `Hosting. Session ID: ${session} (Authenticating...)`;
     } else {
-      ws.send(encodeConnectRequest(session));
-      streamStatus.textContent = "Waiting for host approval...";
+      ws.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId: session }));
+      streamStatus.textContent = "Authenticating with relay...";
     }
   });
 
@@ -802,7 +826,7 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null) {
   // Session persistence: keep reconnecting indefinitely so sessions survive Wi-Fi blips during interviews
   const delay = Math.min(1000 + (reconnectAttempts % 10) * 300, 3000);
   if (role === "host") {
-    statusEl.textContent = `Relay connection lost. Reconnecting in ${Math.round(delay/1000)}s (attempt ${reconnectAttempts})...`;
+    statusEl.textContent = `Relay connection lost. Reconnecting in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})...`;
   } else {
     streamStatus.textContent = `Connection lost. Reconnecting (attempt ${reconnectAttempts})...`;
   }
@@ -823,7 +847,7 @@ let isRendering = false;
 async function processFrames() {
   if (isRendering) return;
   isRendering = true;
-  
+
   try {
     let frameCount = 0;
     while (pendingFrames.length > 0) {
@@ -834,7 +858,7 @@ async function processFrames() {
         console.error("Frame render error:", err);
         reportError("client-render-frame", err);
       }
-      
+
       frameCount++;
       if (frameCount % 5 === 0) {
         await new Promise(r => setTimeout(r, 0)); // Batch yield to eliminate scroll latency
@@ -851,14 +875,14 @@ function handleClientMessage(event) {
       const parsed = JSON.parse(event.data);
       if (parsed.type === "relay_auth_ok") {
         relayAuthenticated = true;
-        relay?.send(encodeConnectRequest(activeSessionId, activePairingPin));
+        relay?.send(encodeConnectRequest(activeSessionId));
         streamStatus.textContent = "Waiting for host approval...";
       } else if (parsed.type === "error") {
         streamStatus.textContent = parsed.message || "Connection Error";
         statusEl.textContent = parsed.message || "Connection Error";
         clearCanvas(`Error: ${parsed.message || "Connection failed"}`);
       }
-    } catch (e) {}
+    } catch (e) { }
     return;
   }
   for (const msg of decodeMessages(event.data)) {
@@ -956,7 +980,7 @@ function resolveHostApproval(approved) {
     hostApproved = true;
     relay?.send(encodeConnectResponse(true, "OK"));
     statusMsg.textContent = `Client connected. Streaming active.`;
-    if (!hostActive && hostCapture) {
+    if (!hostActive && (useNativeMacCapture || hostCapture)) {
       startHostStreaming();
     }
     initWebRtcPeerConnection("host", activeSessionId, true).catch((err) =>
@@ -965,6 +989,7 @@ function resolveHostApproval(approved) {
   } else {
     hostApproved = false;
     hostActive = false;
+    window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
     cleanupWebRtcPeerConnection("host-rejected");
     relay?.send(encodeConnectResponse(false, "Rejected by host"));
     statusMsg.textContent = `Connection rejected. Session ID: ${activeSessionId}`;
@@ -1016,7 +1041,7 @@ function handleHostMessage(event) {
         relayAuthenticated = true;
         statusMsg.textContent = `Hosting. Session ID: ${activeSessionId} — Waiting for controller...`;
       }
-    } catch (e) {}
+    } catch (e) { }
     return;
   }
   for (const msg of decodeMessages(event.data)) {
@@ -1039,6 +1064,7 @@ function handleHostMessage(event) {
       hostApproved = false;
       hostApprovalPending = false;
       hostActive = false;
+      window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
       cleanupWebRtcPeerConnection("host-peer-disconnect");
       if (hostApprovalModal) hostApprovalModal.hidden = true;
       statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId}`;
@@ -1136,7 +1162,7 @@ async function renderFrame(payload) {
 }
 
 function sendInput(bytes) {
-  if (relay?.readyState === WebSocket.OPEN) relay.send(bytes);
+  if (relayAuthenticated && relay?.readyState === WebSocket.OPEN) relay.send(bytes);
 }
 
 function sendControlPacket(kind, bytes) {
@@ -1153,7 +1179,7 @@ function sendControlPacket(kind, bytes) {
       diagLog("WARN", "WebRTC", `gupt-control send failed (${kind}), falling back to relay: ${err?.message || err}`);
     }
   }
-  if (relay?.readyState === WebSocket.OPEN) {
+  if (relayAuthenticated && relay?.readyState === WebSocket.OPEN) {
     try {
       relay.send(bytes);
       diagCtrlRelaySent += 1;
@@ -1246,6 +1272,13 @@ window.addEventListener("keyup", (event) => {
   const keycode = event.keyCode || event.which;
   sendControlPacket("keyboard", encodeKeyboard(keycode, false));
   event.preventDefault();
+});
+
+window.addEventListener("blur", () => {
+  if (viewer.hidden || !isSessionConnected) return;
+  [16, 17, 18, 91, 93].forEach((vk) => {
+    sendControlPacket("keyboard", encodeKeyboard(vk, false));
+  });
 });
 
 function normalizedPosition(event) {
@@ -1366,7 +1399,7 @@ async function hostLoop(video, hostCtx) {
 
   const processFrame = async () => {
     if (!hostActive || !hostApproved) return;
-    
+
     if (isEncoding) {
       scheduleNext();
       return;
@@ -1415,7 +1448,7 @@ async function hostLoop(video, hostCtx) {
       } else {
         blob = await new Promise((resolve) => hostCanvas.toBlob(resolve, "image/jpeg", currentQuality));
       }
-      
+
       if (blob && hostActive) {
         const jpeg = new Uint8Array(await blob.arrayBuffer());
         relay.send(encodeBrowserFrame(targetWidth, targetHeight, jpeg));
@@ -1439,7 +1472,66 @@ async function hostLoop(video, hostCtx) {
 
 let hostVideo = null;
 
+async function nativeMacHostLoop() {
+  let isCapturing = false;
+
+  const captureNext = async () => {
+    if (!hostActive || !hostApproved || !useNativeMacCapture) return;
+    if (isCapturing) {
+      scheduleNext();
+      return;
+    }
+
+    if (!relay || !relayAuthenticated || relay.readyState !== WebSocket.OPEN) {
+      scheduleNext();
+      return;
+    }
+
+    if (relay.bufferedAmount > MAX_RELAY_BUFFER_BYTES) {
+      scheduleNext();
+      return;
+    }
+
+    currentQuality = relay.bufferedAmount > 150_000 ? 0.65 : JPEG_QUALITY;
+    isCapturing = true;
+    try {
+      const ab = await window.__TAURI__.core.invoke("capture_screen_jpeg", {
+        scale: streamScale,
+        quality: Math.round(currentQuality * 100),
+      });
+      if (ab instanceof ArrayBuffer && ab.byteLength > 8 && hostActive && hostApproved) {
+        const view = new DataView(ab, 0, 8);
+        const width = view.getUint32(0, true);
+        const height = view.getUint32(4, true);
+        const jpeg = new Uint8Array(ab, 8);
+        if (width > 0 && height > 0 && jpeg.byteLength > 0) {
+          relay.send(encodeBrowserFrame(width, height, jpeg));
+        }
+      }
+    } catch (e) {
+      console.error("Native Mac capture error:", e);
+      reportError("host-native-capture", e);
+    } finally {
+      isCapturing = false;
+      scheduleNext();
+    }
+  };
+
+  const scheduleNext = () => {
+    if (!hostActive || !useNativeMacCapture) return;
+    setTimeout(captureNext, FRAME_INTERVAL_MS);
+  };
+
+  scheduleNext();
+}
+
 function startHostStreaming() {
+  if (useNativeMacCapture) {
+    hostActive = true;
+    nativeMacHostLoop();
+    return;
+  }
+
   if (!hostCapture) return;
 
   if (!hostVideo) {
@@ -1466,6 +1558,8 @@ function startHostStreaming() {
 
 function stopHostStreaming() {
   hostActive = false;
+  useNativeMacCapture = false;
+  window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
   hostCapture?.getTracks().forEach((track) => track.stop());
   hostCapture = null;
 }
@@ -1548,7 +1642,7 @@ async function receiveClipboardText(payload, options = {}) {
 }
 
 async function pollClipboardSync(options = {}) {
-  if (!clipboardSyncEnabled || isPollingClipboard || relay?.readyState !== WebSocket.OPEN) return;
+  if (!clipboardSyncEnabled || isPollingClipboard || !relayAuthenticated || !isSessionConnected || relay?.readyState !== WebSocket.OPEN) return;
 
   isPollingClipboard = true;
   try {
@@ -1622,7 +1716,7 @@ function errorMessage(err) {
 setMode("client");
 
 setInterval(() => {
-  if (relay?.readyState === WebSocket.OPEN) {
+  if (relayAuthenticated && relay?.readyState === WebSocket.OPEN) {
     sendInput(encodeMessage(MessageType.Heartbeat));
   }
 }, 2000);
@@ -1666,7 +1760,7 @@ setInterval(() => {
   }
 }, 1000);
 
-  // Milestone C.1: 5-second diagnostic summary logger (always active across lifecycle)
+// Milestone C.1: 5-second diagnostic summary logger (always active across lifecycle)
 setInterval(() => {
   const recv = diagRecvFrames;
   const rend = diagRenderedFrames;
@@ -1713,11 +1807,11 @@ setInterval(() => {
     "INFO",
     "DIAG-CTRL 5s",
     `phase=${phase} ctrlTx=${ctrlActive} ctrlDc=${webrtcControlDc?.readyState || "none"} pair=${webrtcSelectedPairType} ` +
-      `recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
-      `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
-      `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
-      `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
-      `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"} ` +
-      `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail}`
+    `recv=${recv} (${(recv / 5).toFixed(1)} fps) rend=${rend} drop=${drop} ` +
+    `avgKB=${recv ? (bytes / 1024 / recv).toFixed(1) : "0.0"} maxKB=${(maxB / 1024).toFixed(1)} ` +
+    `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
+    `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
+    `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"} ` +
+    `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail}`
   );
 }, 5000);

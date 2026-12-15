@@ -3,6 +3,9 @@
 use base64::{engine::general_purpose, Engine as _};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use gupt_core::platform;
+use gupt_core::platform::macos_input::MacModifierState;
+use image::codecs::jpeg::JpegEncoder;
+use image::ExtendedColorType;
 use lazy_static::lazy_static;
 use serde::Serialize;
 use std::{
@@ -17,6 +20,94 @@ const MOUSE_BUTTON_MOVE_ONLY: u8 = 255;
 lazy_static! {
     static ref INPUT: Mutex<Option<Enigo>> = Mutex::new(None);
     static ref DIAG_LOG_MTX: Mutex<()> = Mutex::new(());
+    static ref MAC_MODIFIERS: Mutex<MacModifierState> = Mutex::new(MacModifierState::default());
+}
+
+#[derive(Serialize)]
+struct MacPermissionsDto {
+    supported: bool,
+    screen_recording: bool,
+    accessibility: bool,
+}
+
+#[tauri::command]
+fn check_macos_permissions() -> MacPermissionsDto {
+    #[cfg(target_os = "macos")]
+    {
+        return MacPermissionsDto {
+            supported: true,
+            screen_recording: platform::macos::has_screen_capture_permission(),
+            accessibility: platform::macos::has_accessibility_permission(false),
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        MacPermissionsDto {
+            supported: false,
+            screen_recording: true,
+            accessibility: true,
+        }
+    }
+}
+
+#[tauri::command]
+fn request_macos_permissions() -> MacPermissionsDto {
+    #[cfg(target_os = "macos")]
+    {
+        let screen_recording = platform::macos::request_screen_capture_permission();
+        let accessibility = platform::macos::has_accessibility_permission(true);
+        return MacPermissionsDto {
+            supported: true,
+            screen_recording,
+            accessibility,
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        MacPermissionsDto {
+            supported: false,
+            screen_recording: true,
+            accessibility: true,
+        }
+    }
+}
+
+#[tauri::command]
+fn capture_screen_jpeg(scale: Option<f32>, quality: Option<u8>) -> Result<tauri::ipc::Response, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (src_w, src_h, bgra) = platform::macos::capture_main_display_bgra()?;
+        let scale_clamped = scale.unwrap_or(1.0).clamp(0.25, 1.0);
+        let quality_clamped = quality.unwrap_or(76).clamp(30, 95);
+        let (dst_w, dst_h, rgb) = scale_bgra_to_rgb(&bgra, src_w, src_h, scale_clamped, 1920);
+
+        let mut payload = Vec::with_capacity(8 + (dst_w as usize * dst_h as usize) / 4);
+        payload.extend_from_slice(&dst_w.to_le_bytes());
+        payload.extend_from_slice(&dst_h.to_le_bytes());
+
+        let encoder = JpegEncoder::new_with_quality(&mut payload, quality_clamped);
+        encoder
+            .write_image(&rgb, dst_w, dst_h, ExtendedColorType::Rgb8)
+            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+
+        return Ok(tauri::ipc::Response::new(payload));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (scale, quality);
+        Err("Native capture_screen_jpeg is only implemented for macOS".to_string())
+    }
+}
+
+#[tauri::command]
+fn reset_modifiers() -> Result<(), String> {
+    if let Ok(mut mods) = MAC_MODIFIERS.lock() {
+        mods.clear();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -58,6 +149,11 @@ fn inject_mouse(
         let pt = CGPoint::new(target_x, target_y);
 
         if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+            let mod_flags = MAC_MODIFIERS
+                .lock()
+                .map(|m| platform::macos::modifier_state_to_cg_flags(&m))
+                .unwrap_or(core_graphics::event::CGEventFlags::CGEventFlagNull);
+
             if wheel_delta != 0 {
                 let scroll_lines = (wheel_delta / 120).clamp(-10, 10);
                 let scroll_lines = if scroll_lines == 0 {
@@ -66,6 +162,7 @@ fn inject_mouse(
                     scroll_lines
                 };
                 if let Ok(ev) = CGEvent::new_scroll_event(source.clone(), 1, 1, scroll_lines, 0, 0) {
+                    ev.set_flags(mod_flags);
                     ev.post(CGEventTapLocation::HID);
                 }
             }
@@ -77,6 +174,7 @@ fn inject_mouse(
                     CGEventType::MouseMoved
                 };
                 if let Ok(ev) = CGEvent::new_mouse_event(source.clone(), move_type, pt, CGMouseButton::Left) {
+                    ev.set_flags(mod_flags);
                     ev.post(CGEventTapLocation::HID);
                 }
             } else {
@@ -106,6 +204,7 @@ fn inject_mouse(
                     if is_down {
                         click_ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
                     }
+                    click_ev.set_flags(mod_flags);
                     click_ev.post(CGEventTapLocation::HID);
                 }
             }
@@ -158,9 +257,18 @@ fn inject_keyboard(keycode: u16, is_down: bool) -> Result<(), String> {
         use core_graphics::event::{CGEvent, CGEventTapLocation, CGKeyCode};
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
-        if let Some(mac_code) = windows_virtual_key_to_mac_key(keycode) {
+        let mod_flags = {
+            let mut mods = MAC_MODIFIERS
+                .lock()
+                .map_err(|_| "modifier lock was poisoned".to_string())?;
+            mods.update(keycode, is_down);
+            platform::macos::modifier_state_to_cg_flags(&mods)
+        };
+
+        if let Some(mac_code) = platform::macos_input::windows_virtual_key_to_mac_key(keycode) {
             if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
                 if let Ok(ev) = CGEvent::new_keyboard_event(source, mac_code as CGKeyCode, is_down) {
+                    ev.set_flags(mod_flags);
                     ev.post(CGEventTapLocation::HID);
                     return Ok(());
                 }
@@ -296,6 +404,10 @@ fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             platform_capabilities,
+            check_macos_permissions,
+            request_macos_permissions,
+            capture_screen_jpeg,
+            reset_modifiers,
             inject_input_preview,
             inject_mouse,
             inject_keyboard,
@@ -436,115 +548,44 @@ fn mouse_button(button: u8) -> Button {
     }
 }
 
-fn windows_virtual_key_to_mac_key(keycode: u16) -> Option<u16> {
-    match keycode {
-        // Letters (VK_A 0x41 ..= VK_Z 0x5A)
-        0x41 => Some(0x00), // A
-        0x42 => Some(0x0B), // B
-        0x43 => Some(0x08), // C
-        0x44 => Some(0x02), // D
-        0x45 => Some(0x0E), // E
-        0x46 => Some(0x03), // F
-        0x47 => Some(0x05), // G
-        0x48 => Some(0x04), // H
-        0x49 => Some(0x22), // I
-        0x4A => Some(0x26), // J
-        0x4B => Some(0x28), // K
-        0x4C => Some(0x25), // L
-        0x4D => Some(0x2E), // M
-        0x4E => Some(0x2D), // N
-        0x4F => Some(0x1F), // O
-        0x50 => Some(0x23), // P
-        0x51 => Some(0x0C), // Q
-        0x52 => Some(0x0F), // R
-        0x53 => Some(0x01), // S
-        0x54 => Some(0x11), // T
-        0x55 => Some(0x20), // U
-        0x56 => Some(0x09), // V
-        0x57 => Some(0x0D), // W
-        0x58 => Some(0x07), // X
-        0x59 => Some(0x10), // Y
-        0x5A => Some(0x06), // Z
-
-        // Digits (0x30 ..= 0x39)
-        0x30 => Some(0x1D), // 0
-        0x31 => Some(0x12), // 1
-        0x32 => Some(0x13), // 2
-        0x33 => Some(0x14), // 3
-        0x34 => Some(0x15), // 4
-        0x35 => Some(0x17), // 5
-        0x36 => Some(0x16), // 6
-        0x37 => Some(0x1A), // 7
-        0x38 => Some(0x1C), // 8
-        0x39 => Some(0x19), // 9
-
-        // Navigation & Control
-        0x08 => Some(0x33), // Backspace / Delete
-        0x09 => Some(0x30), // Tab
-        0x0D => Some(0x24), // Return / Enter
-        0x10 => Some(0x38), // Shift
-        0x11 => Some(0x3B), // Control
-        0x12 => Some(0x3A), // Option / Alt
-        0x14 => Some(0x39), // CapsLock
-        0x1B => Some(0x35), // Escape
-        0x20 => Some(0x31), // Space
-        0x21 => Some(0x74), // PageUp
-        0x22 => Some(0x79), // PageDown
-        0x23 => Some(0x77), // End
-        0x24 => Some(0x73), // Home
-        0x25 => Some(0x7B), // Left Arrow
-        0x26 => Some(0x7E), // Up Arrow
-        0x27 => Some(0x7C), // Right Arrow
-        0x28 => Some(0x7D), // Down Arrow
-        0x2E => Some(0x75), // Forward Delete
-        0x5B | 0x5C | 0xE0 | 0xE1 => Some(0x37), // Command / Meta (Win)
-
-        // Punctuation & Symbols
-        0xBA => Some(0x29), // ;
-        0xBB => Some(0x18), // =
-        0xBC => Some(0x2B), // ,
-        0xBD => Some(0x1B), // -
-        0xBE => Some(0x2F), // .
-        0xBF => Some(0x2C), // /
-        0xC0 => Some(0x32), // `
-        0xDB => Some(0x21), // [
-        0xDC => Some(0x2A), // \
-        0xDD => Some(0x1E), // ]
-        0xDE => Some(0x27), // '
-
-        // Function keys F1 - F12
-        0x70 => Some(0x7A), // F1
-        0x71 => Some(0x78), // F2
-        0x72 => Some(0x63), // F3
-        0x73 => Some(0x76), // F4
-        0x74 => Some(0x60), // F5
-        0x75 => Some(0x61), // F6
-        0x76 => Some(0x62), // F7
-        0x77 => Some(0x64), // F8
-        0x78 => Some(0x65), // F9
-        0x79 => Some(0x6D), // F10
-        0x7A => Some(0x67), // F11
-        0x7B => Some(0x6F), // F12
-
-        // Numpad (0x60 ..= 0x69)
-        0x60 => Some(0x52), // Num 0
-        0x61 => Some(0x53), // Num 1
-        0x62 => Some(0x54), // Num 2
-        0x63 => Some(0x55), // Num 3
-        0x64 => Some(0x56), // Num 4
-        0x65 => Some(0x57), // Num 5
-        0x66 => Some(0x58), // Num 6
-        0x67 => Some(0x59), // Num 7
-        0x68 => Some(0x5B), // Num 8
-        0x69 => Some(0x5C), // Num 9
-        0x6A => Some(0x43), // Num *
-        0x6B => Some(0x45), // Num +
-        0x6D => Some(0x4E), // Num -
-        0x6E => Some(0x41), // Num .
-        0x6F => Some(0x4B), // Num /
-
-        _ => None,
+fn scale_bgra_to_rgb(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    scale: f32,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return (0, 0, Vec::new());
     }
+
+    let mut target_w = (src_w as f32 * scale).round().max(1.0);
+    let mut target_h = (src_h as f32 * scale).round().max(1.0);
+    if target_w > max_dim as f32 || target_h > max_dim as f32 {
+        let factor = (max_dim as f32 / target_w).min(max_dim as f32 / target_h);
+        target_w = (target_w * factor).round().max(1.0);
+        target_h = (target_h * factor).round().max(1.0);
+    }
+
+    let dst_w = target_w as u32;
+    let dst_h = target_h as u32;
+    let mut rgb = vec![0u8; dst_w as usize * dst_h as usize * 3];
+
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
+        let dst_row = dy as usize * dst_w as usize * 3;
+        let src_row = sy * src_w as usize * 4;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
+            let s = src_row + sx * 4;
+            let d = dst_row + dx as usize * 3;
+            rgb[d] = bgra[s + 2];     // R
+            rgb[d + 1] = bgra[s + 1]; // G
+            rgb[d + 2] = bgra[s];     // B
+        }
+    }
+
+    (dst_w, dst_h, rgb)
 }
 
 fn windows_virtual_key_to_enigo_key(keycode: u16) -> Option<Key> {
@@ -661,6 +702,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_scale_bgra_to_rgb_downscales_and_swaps_channels() {
+        // 4x2 BGRA image with [B=10, G=20, R=30, A=255]
+        let mut bgra = Vec::with_capacity(4 * 2 * 4);
+        for _ in 0..(4 * 2) {
+            bgra.extend_from_slice(&[10, 20, 30, 255]);
+        }
+        let (w, h, rgb) = scale_bgra_to_rgb(&bgra, 4, 2, 0.5, 1920);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![30, 20, 10, 30, 20, 10]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn test_cg_keyboard() {
         use core_graphics::event::{CGEvent, CGKeyCode};
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -671,6 +725,7 @@ mod tests {
         assert!(key_ev.is_ok());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_cg_mouse_fields() {
         use core_graphics::event::{CGEvent, CGEventType, CGMouseButton, EventField};

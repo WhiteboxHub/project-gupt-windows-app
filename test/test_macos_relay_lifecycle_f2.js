@@ -1,7 +1,14 @@
 import assert from "assert";
+import {
+  MessageType,
+  decodeMessages,
+  encodeConnectRequest,
+  encodeMessage,
+} from "../CrossPlatform/apps/gupt-desktop/src/protocol.js";
 
 // Verifies Milestone F2 macOS relay socket ownership, stale callback isolation,
-// WebRTC preservation during temporary relay drops, and disconnect reason handling.
+// WebRTC preservation during temporary relay drops, client relay_auth handshake,
+// and disconnect reason handling.
 
 class MockWebSocket {
   constructor(url) {
@@ -9,6 +16,7 @@ class MockWebSocket {
     this.readyState = 1; // OPEN
     this.listeners = { open: [], message: [], close: [], error: [] };
     this._guptStale = false;
+    this.sent = [];
   }
   addEventListener(type, fn) {
     this.listeners[type].push(fn);
@@ -28,7 +36,9 @@ class MockWebSocket {
       fn();
     }
   }
-  send() {}
+  send(data) {
+    this.sent.push(data);
+  }
 }
 
 class MockMacLifecycleF2 {
@@ -37,6 +47,7 @@ class MockMacLifecycleF2 {
     this.relayGeneration = 0;
     this.activeSessionId = "";
     this.isSessionConnected = false;
+    this.relayAuthenticated = false;
     this.intentionalDisconnect = false;
     this.reconnectAttempts = 0;
     this.reconnectTimer = null;
@@ -49,6 +60,8 @@ class MockMacLifecycleF2 {
     this.disconnectReasons = [];
     this.errors = [];
     this.hostApproved = false;
+    this.relayAuthenticated = false;
+    this.activeHostSecret = "";
   }
 
   cleanupWebRtcPeerConnection(caller = "unknown") {
@@ -74,9 +87,10 @@ class MockMacLifecycleF2 {
       this.clearedTimers.push(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.relayAuthenticated = false;
     const prev = this.closeRelaySocket(`connect-${role}-${session}`);
     const gen = ++this.relayGeneration;
-    const ws = new MockWebSocket(`wss://relay/${role}/${session}`);
+    const ws = new MockWebSocket(`wss://relay-v2/${role}/${session}`);
     this.relay = ws;
 
     const isOwnedSocket = () => {
@@ -89,9 +103,25 @@ class MockMacLifecycleF2 {
     ws.addEventListener("open", () => {
       if (!isOwnedSocket()) return;
       this.reconnectAttempts = 0;
+      if (role === "host") {
+        if (this.activeHostSecret) {
+          ws.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: this.activeHostSecret }));
+        }
+      } else {
+        ws.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId: session }));
+      }
     });
-    ws.addEventListener("message", () => {
+    ws.addEventListener("message", (ev) => {
       if (!isOwnedSocket()) return;
+      if (typeof ev?.data === "string") {
+        const parsed = JSON.parse(ev.data);
+        if (parsed.type === "relay_auth_ok") {
+          this.relayAuthenticated = true;
+          if (role === "client") {
+            ws.send(encodeConnectRequest(this.activeSessionId));
+          }
+        }
+      }
     });
     ws.addEventListener("close", (ev) => {
       if (!isOwnedSocket()) return;
@@ -114,6 +144,7 @@ class MockMacLifecycleF2 {
     }
 
     this.isSessionConnected = false;
+    this.relayAuthenticated = false;
     const pcState = this.webrtcPc?.connectionState || "none";
     if (this.webrtcPc && pcState === "connected") {
       // Preserve connected PeerConnection and open gupt-control!
@@ -142,6 +173,7 @@ class MockMacLifecycleF2 {
     const prev = this.closeRelaySocket("start-client");
     this.intentionalDisconnect = false;
     this.isSessionConnected = false;
+    this.relayAuthenticated = false;
     this.activeSessionId = session;
     this.reconnectAttempts = 0;
     const res = this.connectRelay("client", session);
@@ -152,6 +184,7 @@ class MockMacLifecycleF2 {
     this.disconnectReasons.push(reason || "user");
     this.intentionalDisconnect = true;
     this.isSessionConnected = false;
+    this.relayAuthenticated = false;
     this.hostApproved = false;
     if (this.reconnectTimer !== null) {
       this.clearedTimers.push(this.reconnectTimer);
@@ -256,6 +289,24 @@ function run() {
   s3.ws.emit("close", { code: 1006 });
   assert.strictEqual(m.cleanupCalls.at(-1), "relay-close-nonconnected");
   assert.strictEqual(m.webrtcPc, null);
+
+  // 11. Client sends JSON relay_auth on open (no binary before relay_auth_ok), then binary ConnectRequest after relay_auth_ok
+  const s4 = m.startClient("mac2mac1");
+  s4.ws.emit("open");
+  assert.strictEqual(s4.ws.sent.length, 1);
+  assert.strictEqual(typeof s4.ws.sent[0], "string");
+  assert.deepStrictEqual(JSON.parse(s4.ws.sent[0]), {
+    type: "relay_auth",
+    role: "client",
+    sessionId: "mac2mac1",
+  });
+  assert.strictEqual(m.relayAuthenticated, false);
+  s4.ws.emit("message", { data: JSON.stringify({ type: "relay_auth_ok", role: "client", sessionId: "mac2mac1" }) });
+  assert.strictEqual(m.relayAuthenticated, true);
+  assert.strictEqual(s4.ws.sent.length, 2);
+  const decodedReq = decodeMessages(s4.ws.sent[1]);
+  assert.strictEqual(decodedReq.length, 1);
+  assert.strictEqual(decodedReq[0].type, MessageType.ConnectRequest);
 
   console.log("ALL MILESTONE F2 MACOS RELAY LIFECYCLE TESTS PASSED!");
 }
