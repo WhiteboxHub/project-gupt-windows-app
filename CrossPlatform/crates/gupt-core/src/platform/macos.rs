@@ -1,6 +1,7 @@
 use crate::platform::macos_input::{windows_virtual_key_to_mac_key, MacModifierState};
 use crate::platform::{PlatformBackend, PlatformCapabilities};
 use crate::types::{DesktopFrame, DirtyRegion, InputEvent, MouseButton, PixelFormat};
+use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;

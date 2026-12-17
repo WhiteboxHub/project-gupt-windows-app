@@ -5,7 +5,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use gupt_core::platform;
 use gupt_core::platform::macos_input::MacModifierState;
 use image::codecs::jpeg::JpegEncoder;
-use image::ExtendedColorType;
+use image::{ExtendedColorType, ImageEncoder};
 use lazy_static::lazy_static;
 use serde::Serialize;
 use std::{

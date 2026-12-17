@@ -61,3 +61,5 @@ build_log.txt
 gupt_errors.txt
 build_error_utf8*.txt
 *.log
+__pycache__/
+*.pyc

@@ -18,11 +18,17 @@ import {
   decodeWebRtcSdp,
   encodeWebRtcCandidate,
   decodeWebRtcCandidate,
+  isV2ServerVersion,
 } from "./protocol.js";
 
-const SIGNALING_HOST = "gupt-signal-server-560359652969.us-central1.run.app";
-const HTTP_BASE = `https://${SIGNALING_HOST}`;
-const RELAY_BASE = `wss://${SIGNALING_HOST}/relay-v2`;
+const DEFAULT_SIGNALING_HOST = "gupt-signal-server-560359652969.us-central1.run.app";
+const urlParams = new URLSearchParams(window.location.search);
+const SIGNALING_HOST = urlParams.get("signalHost") || window.localStorage?.getItem("gupt.signalHost") || DEFAULT_SIGNALING_HOST;
+const SIGNALING_SCHEME = urlParams.get("insecure") === "1" ? "http" : "https";
+const WS_SCHEME = SIGNALING_SCHEME === "http" ? "ws" : "wss";
+const HTTP_BASE = `${SIGNALING_SCHEME}://${SIGNALING_HOST}`;
+const RELAY_BASE_V2 = `${WS_SCHEME}://${SIGNALING_HOST}/relay-v2`;
+const RELAY_BASE_V1 = `${WS_SCHEME}://${SIGNALING_HOST}/relay`;
 const FRAME_INTERVAL_MS = 25; // ~40 FPS - fluid and responsive
 const JPEG_QUALITY = 0.76; // Crisp text clarity while reducing frame size by ~60%
 const MAX_RELAY_BUFFER_BYTES = 64_000; // Drop frames when socket buffer exceeds 64KB to guarantee ZERO latency buildup
@@ -109,6 +115,7 @@ let mode = "client";
 let hostApproved = false;
 let hostApprovalPending = false;
 let relayAuthenticated = false;
+let relayMode = "v2"; // "v2" (/relay-v2 + relay_auth) or "legacy" (/relay v1.2.0)
 let activeHostSecret = "";
 
 // ── Phase 2.2 Milestone C: WebRTC PeerConnection & SDP/ICE Signaling ─────────
@@ -601,6 +608,23 @@ function clearCanvas(message = "") {
   }
 }
 
+async function detectClientRelayMode() {
+  try {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
+    const res = await fetch(`${HTTP_BASE}/health`, controller ? { signal: controller.signal } : undefined);
+    if (timer) clearTimeout(timer);
+    if (!res.ok) return "legacy";
+    const data = await res.json();
+    const detected = isV2ServerVersion(data?.version) ? "v2" : "legacy";
+    diagLog("INFO", "Relay-WS", `Detected signaling server version=${data?.version || "unknown"} -> relayMode=${detected}`);
+    return detected;
+  } catch (err) {
+    diagLog("WARN", "Relay-WS", `Health probe failed, defaulting to legacy /relay: ${err?.message || err}`);
+    return "legacy";
+  }
+}
+
 async function startClient() {
   const session = sessionInput.value.trim();
   if (!session) {
@@ -624,8 +648,10 @@ async function startClient() {
 
   clearCanvas(`Connecting to host (${session})...`);
   showViewer();
+  streamStatus.textContent = "Probing relay server...";
+  relayMode = await detectClientRelayMode();
   streamStatus.textContent = "Connecting to host...";
-  diagLog("INFO", "Session", `Starting client session=${session}`, true);
+  diagLog("INFO", "Session", `Starting client session=${session} relayMode=${relayMode}`, true);
   connectRelay("client", session);
 }
 
@@ -646,6 +672,8 @@ async function startHost() {
     sessionInput.value = sessionId;
     activeSessionId = sessionId;
     activeHostSecret = hostSecret || "";
+    relayMode = activeHostSecret ? "v2" : "legacy";
+    diagLog("INFO", "Session", `Registered host session=${sessionId} relayMode=${relayMode}`, true);
     hostApproved = false;
     hostApprovalPending = false;
     relayAuthenticated = false;
@@ -719,7 +747,8 @@ function closeRelaySocket(reason = "replaced") {
 }
 
 function openRelay(role, session) {
-  const ws = new WebSocket(`${RELAY_BASE}?role=${encodeURIComponent(role)}&session=${encodeURIComponent(session)}`);
+  const base = relayMode === "v2" ? RELAY_BASE_V2 : RELAY_BASE_V1;
+  const ws = new WebSocket(`${base}?role=${encodeURIComponent(role)}&session=${encodeURIComponent(session)}`);
   ws.binaryType = "arraybuffer";
   return ws;
 }
@@ -752,15 +781,25 @@ function connectRelay(role, session) {
   ws.addEventListener("open", () => {
     if (!isOwnedSocket("open")) return;
     reconnectAttempts = 0;
-    diagLog("INFO", "Relay-WS", `WebSocket OPEN (role=${role}, session=${session}, gen=${gen})`, true);
-    if (role === "host") {
-      if (activeHostSecret) {
-        ws.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
+    diagLog("INFO", "Relay-WS", `WebSocket OPEN (role=${role}, mode=${relayMode}, session=${session}, gen=${gen})`, true);
+    if (relayMode === "v2") {
+      if (role === "host") {
+        if (activeHostSecret) {
+          ws.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
+        }
+        statusEl.textContent = `Hosting. Session ID: ${session} (Authenticating...)`;
+      } else {
+        ws.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId: session }));
+        streamStatus.textContent = "Authenticating with relay...";
       }
-      statusEl.textContent = `Hosting. Session ID: ${session} (Authenticating...)`;
     } else {
-      ws.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId: session }));
-      streamStatus.textContent = "Authenticating with relay...";
+      relayAuthenticated = true;
+      if (role === "host") {
+        statusEl.textContent = `Hosting. Session ID: ${session} — Waiting for controller...`;
+      } else {
+        ws.send(encodeConnectRequest(session));
+        streamStatus.textContent = "Waiting for host approval...";
+      }
     }
   });
 
@@ -898,9 +937,11 @@ function handleClientMessage(event) {
       } else {
         lastFrameReceivedAt = Date.now();
         if (freezeBanner) freezeBanner.hidden = true;
-        initWebRtcPeerConnection("controller", activeSessionId, false).catch((err) =>
-          console.error("[WebRTC] Client init error:", err)
-        );
+        if (!webrtcPc || webrtcPc.connectionState === "closed" || webrtcPc.connectionState === "failed") {
+          initWebRtcPeerConnection("controller", activeSessionId, false).catch((err) =>
+            console.error("[WebRTC] Client init error:", err)
+          );
+        }
       }
     } else if (
       msg.type === MessageType.WebRtcOffer ||
@@ -978,6 +1019,7 @@ function resolveHostApproval(approved) {
   if (hostApprovalModal) hostApprovalModal.hidden = true;
   if (approved) {
     hostApproved = true;
+    isSessionConnected = true;
     relay?.send(encodeConnectResponse(true, "OK"));
     statusMsg.textContent = `Client connected. Streaming active.`;
     if (!hostActive && (useNativeMacCapture || hostCapture)) {
@@ -988,6 +1030,7 @@ function resolveHostApproval(approved) {
     );
   } else {
     hostApproved = false;
+    isSessionConnected = false;
     hostActive = false;
     window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
     cleanupWebRtcPeerConnection("host-rejected");
@@ -1063,6 +1106,7 @@ function handleHostMessage(event) {
     } else if (msg.type === MessageType.Disconnect) {
       hostApproved = false;
       hostApprovalPending = false;
+      isSessionConnected = false;
       hostActive = false;
       window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
       cleanupWebRtcPeerConnection("host-peer-disconnect");
@@ -1417,10 +1461,10 @@ async function hostLoop(video, hostCtx) {
     }
 
     // Quality adaptation
-    if (relay.bufferedAmount > 150_000) {
+    if (relay.bufferedAmount > 32_000) {
       currentQuality = 0.65;
     } else {
-      currentQuality = JPEG_QUALITY; // 0.88 - Razor sharp
+      currentQuality = JPEG_QUALITY; // 0.76 - Crisp text clarity
     }
 
     isEncoding = true;
@@ -1492,14 +1536,17 @@ async function nativeMacHostLoop() {
       return;
     }
 
-    currentQuality = relay.bufferedAmount > 150_000 ? 0.65 : JPEG_QUALITY;
+    currentQuality = relay.bufferedAmount > 32_000 ? 0.65 : JPEG_QUALITY;
     isCapturing = true;
     try {
-      const ab = await window.__TAURI__.core.invoke("capture_screen_jpeg", {
+      const rawCap = await window.__TAURI__.core.invoke("capture_screen_jpeg", {
         scale: streamScale,
         quality: Math.round(currentQuality * 100),
       });
-      if (ab instanceof ArrayBuffer && ab.byteLength > 8 && hostActive && hostApproved) {
+      const ab = rawCap instanceof ArrayBuffer
+        ? rawCap
+        : (ArrayBuffer.isView(rawCap) ? rawCap.buffer.slice(rawCap.byteOffset, rawCap.byteOffset + rawCap.byteLength) : null);
+      if (ab && ab.byteLength > 8 && hostActive && hostApproved) {
         const view = new DataView(ab, 0, 8);
         const width = view.getUint32(0, true);
         const height = view.getUint32(4, true);

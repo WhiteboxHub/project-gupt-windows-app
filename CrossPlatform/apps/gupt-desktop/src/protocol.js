@@ -227,3 +227,10 @@ export function decodeWebRtcCandidate(payload) {
   const candidate = new TextDecoder().decode(payload.subarray(WEBRTC_CANDIDATE_HEADER_SIZE, WEBRTC_CANDIDATE_HEADER_SIZE + candLen));
   return { sessionId, role, sdpMid, sdpMLineIndex, ufrag, candidate };
 }
+
+export function isV2ServerVersion(version) {
+  if (typeof version !== "string") return false;
+  const parts = version.split(".").map((n) => parseInt(n, 10));
+  if (parts.length < 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1])) return false;
+  return parts[0] > 1 || (parts[0] === 1 && parts[1] >= 3);
+}
