@@ -30,8 +30,8 @@ const HTTP_BASE = `${SIGNALING_SCHEME}://${SIGNALING_HOST}`;
 const RELAY_BASE_V2 = `${WS_SCHEME}://${SIGNALING_HOST}/relay-v2`;
 const RELAY_BASE_V1 = `${WS_SCHEME}://${SIGNALING_HOST}/relay`;
 const FRAME_INTERVAL_MS = 25; // ~40 FPS - fluid and responsive
-const JPEG_QUALITY = 0.76; // Crisp text clarity while reducing frame size by ~60%
-const MAX_RELAY_BUFFER_BYTES = 64_000; // Drop frames when socket buffer exceeds 64KB to guarantee ZERO latency buildup
+const JPEG_QUALITY = 0.72; // Crisp text clarity while keeping frames compact
+const MAX_RELAY_BUFFER_BYTES = 128_000; // Drop frames when relay socket buffer exceeds 128KB to guarantee low latency
 const MAX_PENDING_FRAMES = 1; // Only render latest frame to stay strictly realtime
 
 const statusMsg = document.getElementById("status");
@@ -65,29 +65,68 @@ function triggerManualReconnect() {
 bannerReconnectBtn?.addEventListener("click", triggerManualReconnect);
 refreshStreamBtn?.addEventListener("click", triggerManualReconnect);
 
+async function setKeepAwake(active) {
+  if (!window.__TAURI__?.core?.invoke) return;
+  try {
+    await window.__TAURI__.core.invoke("set_keep_awake", { active: !!active });
+  } catch (err) {
+    diagLog("WARN", "Power", `set_keep_awake(${!!active}) failed: ${err?.message || err}`);
+  }
+}
+
+let isAppFullscreen = false;
+
+function syncFullscreenButtons(active) {
+  isAppFullscreen = !!active;
+  if (fullScreenBtn && exitFullScreenBtn) {
+    fullScreenBtn.hidden = isAppFullscreen;
+    exitFullScreenBtn.hidden = !isAppFullscreen;
+  }
+}
+
+async function setAppFullscreen(enable) {
+  if (window.__TAURI__?.core?.invoke) {
+    try {
+      await window.__TAURI__.core.invoke("set_fullscreen", { fullscreen: enable });
+      syncFullscreenButtons(enable);
+      return;
+    } catch (err) {
+      console.warn("Tauri set_fullscreen error:", err);
+    }
+  }
+  try {
+    if (enable && !document.fullscreenElement) {
+      await document.documentElement.requestFullscreen();
+    } else if (!enable && document.fullscreenElement) {
+      await document.exitFullscreen();
+    }
+    syncFullscreenButtons(!!document.fullscreenElement);
+  } catch (err) {
+    console.warn("Fullscreen error:", err);
+  }
+}
+
 if (fullScreenBtn && exitFullScreenBtn) {
   fullScreenBtn.addEventListener("click", () => {
-    document.documentElement.requestFullscreen().catch((err) => {
-      console.warn("Fullscreen error:", err);
-    });
+    setAppFullscreen(true);
   });
 
   exitFullScreenBtn.addEventListener("click", () => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(err => console.warn(err));
-    }
+    setAppFullscreen(false);
   });
 
   document.addEventListener("fullscreenchange", () => {
-    if (document.fullscreenElement) {
-      fullScreenBtn.hidden = true;
-      exitFullScreenBtn.hidden = false;
-    } else {
-      fullScreenBtn.hidden = false;
-      exitFullScreenBtn.hidden = true;
-    }
+    syncFullscreenButtons(!!document.fullscreenElement);
   });
 }
+
+window.addEventListener("resize", () => {
+  if (window.__TAURI__?.core?.invoke) {
+    window.__TAURI__.core.invoke("is_fullscreen").then((fs) => {
+      syncFullscreenButtons(!!fs);
+    }).catch(() => {});
+  }
+});
 
 const sidebarToggle = document.getElementById("sidebarToggle");
 const sidebar = document.getElementById("sidebar");
@@ -117,11 +156,19 @@ let hostApprovalPending = false;
 let relayAuthenticated = false;
 let relayMode = "v2"; // "v2" (/relay-v2 + relay_auth) or "legacy" (/relay v1.2.0)
 let activeHostSecret = "";
+let approvedClientToken = "";
+let pendingClientToken = "";
+const clientInstanceToken = (
+  typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID().replace(/-/g, "").slice(0, 20)
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+);
 
 // ── Phase 2.2 Milestone C: WebRTC PeerConnection & SDP/ICE Signaling ─────────
 let webrtcPc = null;
 let webrtcDc = null;
 let webrtcControlDc = null;
+let webrtcVideoDc = null;
 let webrtcGeneration = 0;
 let webrtcRole = null;
 let webrtcSelectedPairType = "unknown";
@@ -191,7 +238,7 @@ function cleanupWebRtcPeerConnection(caller = "unknown") {
   const prevPcState = webrtcPc?.connectionState || "none";
   const prevIceState = webrtcPc?.iceConnectionState || "none";
   const prevCtrlState = webrtcControlDc?.readyState || "none";
-  const hadPc = !!webrtcPc || !!webrtcControlDc || !!webrtcDc;
+  const hadPc = !!webrtcPc || !!webrtcControlDc || !!webrtcVideoDc || !!webrtcDc;
 
   webrtcGeneration += 1;
   webrtcRemoteCandidateQueue = [];
@@ -201,6 +248,10 @@ function cleanupWebRtcPeerConnection(caller = "unknown") {
   if (webrtcControlDc) {
     try { webrtcControlDc.close(); } catch (e) { }
     webrtcControlDc = null;
+  }
+  if (webrtcVideoDc) {
+    try { webrtcVideoDc.close(); } catch (e) { }
+    webrtcVideoDc = null;
   }
   if (webrtcDc) {
     try { webrtcDc.close(); } catch (e) { }
@@ -229,6 +280,103 @@ function classifyIcePairType(localType, remoteType) {
     cls = "host-to-host";
   }
   return `${cls}(${localType || "unknown"}->${remoteType || "unknown"})`;
+}
+
+const VIDEO_CHUNK_MAGIC = 0xFF;
+
+function setupVideoDataChannel(ch, gen, localRole) {
+  let videoChunkAsm = null;
+  ch.binaryType = "arraybuffer";
+  ch.onopen = () => {
+    if (gen !== webrtcGeneration) return;
+    diagLog("INFO", "WebRTC", `DataChannel OPEN: ${ch.label} (role=${localRole}, ordered=${ch.ordered})`, true);
+    if (localRole === "host") {
+      forceNextFrame = true;
+    }
+  };
+  ch.onclose = () => {
+    if (gen !== webrtcGeneration) return;
+    videoChunkAsm = null;
+    if (webrtcVideoDc === ch) {
+      webrtcVideoDc = null;
+    }
+    diagLog("INFO", "WebRTC", `DataChannel CLOSED: ${ch.label}`, true);
+  };
+  ch.onerror = (err) => {
+    if (gen !== webrtcGeneration) return;
+    diagLog("WARN", "WebRTC", `DataChannel ERROR (${ch.label}): ${err?.message || err}`);
+  };
+  ch.onmessage = async (event) => {
+    if (gen !== webrtcGeneration || localRole !== "controller") return;
+    try {
+      let buf = event.data;
+      if (buf instanceof Blob) {
+        buf = await buf.arrayBuffer();
+      } else if (ArrayBuffer.isView(buf)) {
+        buf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      }
+      if (!(buf instanceof ArrayBuffer) || buf.byteLength === 0) return;
+
+      const bytes = new Uint8Array(buf);
+      if (bytes[0] === VIDEO_CHUNK_MAGIC) {
+        if (bytes.byteLength <= 5) return;
+        const hdr = new DataView(bytes.buffer, bytes.byteOffset, 5);
+        const frameId = hdr.getUint16(1, true);
+        const chunkIdx = hdr.getUint8(3);
+        const chunkCount = hdr.getUint8(4);
+        if (chunkCount === 0 || chunkIdx >= chunkCount) {
+          videoChunkAsm = null;
+          return;
+        }
+        if (!videoChunkAsm || videoChunkAsm.frameId !== frameId || videoChunkAsm.count !== chunkCount) {
+          videoChunkAsm = {
+            frameId,
+            count: chunkCount,
+            received: 0,
+            parts: new Array(chunkCount),
+            totalBytes: 0,
+          };
+        }
+        if (!videoChunkAsm.parts[chunkIdx]) {
+          const part = bytes.subarray(5);
+          videoChunkAsm.parts[chunkIdx] = part;
+          videoChunkAsm.received += 1;
+          videoChunkAsm.totalBytes += part.byteLength;
+        }
+        if (videoChunkAsm.received < videoChunkAsm.count) {
+          return;
+        }
+        const merged = new Uint8Array(videoChunkAsm.totalBytes);
+        let offset = 0;
+        for (let i = 0; i < videoChunkAsm.count; i += 1) {
+          const p = videoChunkAsm.parts[i];
+          if (!p) {
+            videoChunkAsm = null;
+            return;
+          }
+          merged.set(p, offset);
+          offset += p.byteLength;
+        }
+        videoChunkAsm = null;
+        for (const msg of decodeMessages(merged.buffer)) {
+          if (msg.type === MessageType.FrameData) {
+            handleIncomingFramePayload(msg.payload);
+          }
+        }
+        return;
+      }
+
+      videoChunkAsm = null;
+      for (const msg of decodeMessages(buf)) {
+        if (msg.type === MessageType.FrameData) {
+          handleIncomingFramePayload(msg.payload);
+        }
+      }
+    } catch (err) {
+      videoChunkAsm = null;
+      diagLog("WARN", "WebRTC", `gupt-video onmessage decode error: ${err?.message || err}`);
+    }
+  };
 }
 
 function setupControlDataChannel(ch, gen, localRole) {
@@ -273,12 +421,19 @@ function setupControlDataChannel(ch, gen, localRole) {
             injectHostKeyboardPayload(msg.payload);
           } else if (msg.type === MessageType.FrameAck) {
             diagCtrlWebRtcRecv += 1;
+          } else if (msg.type === MessageType.RefreshRequest) {
+            forceNextFrame = true;
+          } else if (msg.type === MessageType.Heartbeat) {
+            diagCtrlWebRtcRecv += 1;
+          } else if (msg.type === MessageType.Disconnect) {
+            handleHostPeerDisconnect();
           }
         } else if (localRole === "controller") {
           if (
             msg.type === MessageType.FrameAck ||
             msg.type === MessageType.MouseEvent ||
-            msg.type === MessageType.KeyboardEvent
+            msg.type === MessageType.KeyboardEvent ||
+            msg.type === MessageType.Heartbeat
           ) {
             diagCtrlWebRtcRecv += 1;
           }
@@ -353,6 +508,23 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
     diagLog(lvl, "WebRTC", `connectionState -> ${state} (session=${sessionId})`, state === "connected" || state === "failed");
     if (state === "failed") {
       cleanupWebRtcPeerConnection("pc-connection-failed");
+      if (localRole === "host" && hostApproved && !intentionalDisconnect) {
+        forceNextFrame = true;
+        setTimeout(() => {
+          if (
+            hostApproved &&
+            !intentionalDisconnect &&
+            activeSessionId === sessionId &&
+            !webrtcPc &&
+            relayAuthenticated &&
+            relay?.readyState === WebSocket.OPEN
+          ) {
+            initWebRtcPeerConnection("host", sessionId, true).catch((err) =>
+              console.error("[WebRTC] Host recovery init error:", err)
+            );
+          }
+        }, 2000);
+      }
     }
   };
 
@@ -403,6 +575,9 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
     if (ch.label === "gupt-control") {
       webrtcControlDc = ch;
       setupControlDataChannel(ch, gen, localRole);
+    } else if (ch.label === "gupt-video") {
+      webrtcVideoDc = ch;
+      setupVideoDataChannel(ch, gen, localRole);
     } else {
       webrtcDc = ch;
       webrtcDc.onopen = () => {
@@ -440,6 +615,10 @@ async function initWebRtcPeerConnection(localRole, sessionId, isOfferer) {
       webrtcControlDc = webrtcPc.createDataChannel("gupt-control", { ordered: true });
       diagLog("INFO", "WebRTC", `Created DataChannel: gupt-control (ordered=${webrtcControlDc.ordered})`, true);
       setupControlDataChannel(webrtcControlDc, gen, localRole);
+
+      webrtcVideoDc = webrtcPc.createDataChannel("gupt-video", { ordered: true });
+      diagLog("INFO", "WebRTC", `Created DataChannel: gupt-video (ordered=${webrtcVideoDc.ordered})`, true);
+      setupVideoDataChannel(webrtcVideoDc, gen, localRole);
 
       const offer = await webrtcPc.createOffer();
       await webrtcPc.setLocalDescription(offer);
@@ -555,6 +734,7 @@ viewModeSelect?.addEventListener("change", () => {
 });
 streamSizeSelect?.addEventListener("change", () => {
   streamScale = Number(streamSizeSelect.value) || 1;
+  forceNextFrame = true;
 });
 clipboardSyncToggle?.addEventListener("change", () => {
   clipboardSyncEnabled = clipboardSyncToggle.checked;
@@ -625,6 +805,13 @@ async function detectClientRelayMode() {
   }
 }
 
+function extractConnectToken(payload) {
+  if (!payload || payload.byteLength < 96) return "";
+  let end = 32;
+  while (end < 96 && payload[end] !== 0) end += 1;
+  return new TextDecoder().decode(payload.subarray(32, end));
+}
+
 async function startClient() {
   const session = sessionInput.value.trim();
   if (!session) {
@@ -648,6 +835,7 @@ async function startClient() {
 
   clearCanvas(`Connecting to host (${session})...`);
   showViewer();
+  setKeepAwake(true);
   streamStatus.textContent = "Probing relay server...";
   relayMode = await detectClientRelayMode();
   streamStatus.textContent = "Connecting to host...";
@@ -724,6 +912,7 @@ async function startHost() {
     }
 
     statusEl.textContent = `Session ID: ${sessionId}`;
+    setKeepAwake(true);
     connectRelay("host", sessionId);
   } catch (err) {
     console.error("Host Error:", err);
@@ -734,14 +923,20 @@ async function startHost() {
 
 let relayGeneration = 0;
 
-function closeRelaySocket(reason = "replaced") {
+function closeRelaySocket(reason = "replaced", deferCloseMs = 0) {
   if (!relay) return;
   const old = relay;
   relay = null;
   relayGeneration += 1;
   try {
     old._guptStale = true;
-    old.close();
+    if (deferCloseMs > 0) {
+      setTimeout(() => {
+        try { old.close(); } catch (e) { }
+      }, deferCloseMs);
+    } else {
+      old.close();
+    }
     diagLog("INFO", "Relay-WS", `Closed previous relay socket (reason=${reason}, gen=${relayGeneration})`);
   } catch (e) { }
 }
@@ -797,7 +992,7 @@ function connectRelay(role, session) {
       if (role === "host") {
         statusEl.textContent = `Hosting. Session ID: ${session} — Waiting for controller...`;
       } else {
-        ws.send(encodeConnectRequest(session));
+        ws.send(encodeConnectRequest(session, clientInstanceToken));
         streamStatus.textContent = "Waiting for host approval...";
       }
     }
@@ -815,8 +1010,7 @@ function connectRelay(role, session) {
   });
   ws.addEventListener("error", () => {
     if (!isOwnedSocket("error")) return;
-    diagLog("ERROR", "Relay-WS", `WebSocket ERROR (role=${role}, session=${session})`, true);
-    reportError(`${role}-relay`, `Relay websocket error for session ${session}`);
+    diagLog("WARN", "Relay-WS", `WebSocket ERROR (role=${role}, session=${session})`, true);
   });
 }
 
@@ -834,25 +1028,30 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null) {
   relayAuthenticated = false;
 
   const pcState = webrtcPc?.connectionState || "none";
-  if (webrtcPc && pcState === "connected") {
+  const webrtcConnected = !!(webrtcPc && pcState === "connected");
+  if (webrtcConnected) {
     diagLog(
       "INFO",
       "WebRTC",
-      `Preserving connected PeerConnection during temporary relay close (session=${session}, ctrlDc=${webrtcControlDc?.readyState || "none"})`,
+      `Preserving connected PeerConnection during temporary relay close (session=${session}, ctrlDc=${webrtcControlDc?.readyState || "none"}, videoDc=${webrtcVideoDc?.readyState || "none"})`,
       true
     );
+    if (role === "client") {
+      isSessionConnected = true;
+    }
   } else if (webrtcPc) {
     cleanupWebRtcPeerConnection("relay-close-nonconnected");
   }
 
-  if (role === "host") {
-    hostApproved = false;
-    hostApprovalPending = false;
-    if (hostApprovalModal) hostApprovalModal.hidden = true;
-    hostActive = false;
-  }
   if (intentionalDisconnect) {
-    if (role === "host") stopHostStreaming();
+    if (role === "host") {
+      hostApproved = false;
+      hostApprovalPending = false;
+      approvedClientToken = "";
+      pendingClientToken = "";
+      if (hostApprovalModal) hostApprovalModal.hidden = true;
+      stopHostStreaming();
+    }
     if (role === "client") streamStatus.textContent = "Disconnected";
     return;
   }
@@ -908,13 +1107,39 @@ async function processFrames() {
   }
 }
 
+function handleIncomingFramePayload(payload) {
+  isSessionConnected = true;
+  if (streamStatus.textContent !== "Connected" && !streamStatus.textContent.startsWith("Connected (")) {
+    streamStatus.textContent = "Connected";
+  }
+  lastFrameReceivedAt = Date.now();
+  if (freezeBanner && !freezeBanner.hidden) freezeBanner.hidden = true;
+
+  // Extract frame number immediately and ACK back to host with zero queue delay
+  if (payload.byteLength >= 4) {
+    const frameNumber = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
+    sendControlPacket("ack", encodeFrameAck(frameNumber));
+  }
+
+  // Preserve strict FIFO frame sequence with bounded queue to prevent latency buildup
+  diagRecvFrames += 1;
+  diagTotalBytes += payload.byteLength;
+  if (payload.byteLength > diagMaxBytes) diagMaxBytes = payload.byteLength;
+  if (pendingFrames.length >= MAX_PENDING_FRAMES) {
+    diagDroppedFrames += pendingFrames.length;
+    pendingFrames.length = 0;
+  }
+  pendingFrames.push(payload);
+  processFrames().catch(err => console.error("Render loop error:", err));
+}
+
 function handleClientMessage(event) {
   if (typeof event.data === "string") {
     try {
       const parsed = JSON.parse(event.data);
       if (parsed.type === "relay_auth_ok") {
         relayAuthenticated = true;
-        relay?.send(encodeConnectRequest(activeSessionId));
+        relay?.send(encodeConnectRequest(activeSessionId, clientInstanceToken));
         streamStatus.textContent = "Waiting for host approval...";
       } else if (parsed.type === "error") {
         streamStatus.textContent = parsed.message || "Connection Error";
@@ -927,6 +1152,10 @@ function handleClientMessage(event) {
   for (const msg of decodeMessages(event.data)) {
     if (msg.type === MessageType.ConnectResponse) {
       const accepted = !!msg.payload[0];
+      if (!accepted && isSessionConnected) {
+        diagLog("WARN", "Session", "Ignoring late ConnectResponse(false) on active session");
+        continue;
+      }
       isSessionConnected = accepted;
       streamStatus.textContent = accepted ? "Connected" : "Access Denied";
       if (!accepted) {
@@ -953,29 +1182,9 @@ function handleClientMessage(event) {
         console.error("[WebRTC] Client signaling error:", err)
       );
     } else if (msg.type === MessageType.FrameData) {
-      isSessionConnected = true;
-      if (streamStatus.textContent !== "Connected") {
-        streamStatus.textContent = "Connected";
-      }
-      lastFrameReceivedAt = Date.now();
-      if (freezeBanner && !freezeBanner.hidden) freezeBanner.hidden = true;
-
-      // Extract frame number immediately and ACK back to host with zero queue delay
-      if (msg.payload.byteLength >= 4) {
-        const frameNumber = new DataView(msg.payload.buffer, msg.payload.byteOffset, 4).getUint32(0, true);
-        sendControlPacket("ack", encodeFrameAck(frameNumber));
-      }
-
-      // Preserve strict FIFO frame sequence with bounded queue to prevent latency buildup
-      diagRecvFrames += 1;
-      diagTotalBytes += msg.payload.byteLength;
-      if (msg.payload.byteLength > diagMaxBytes) diagMaxBytes = msg.payload.byteLength;
-      if (pendingFrames.length > 4) {
-        pendingFrames.shift();
-        diagDroppedFrames += 1;
-      }
-      pendingFrames.push(msg.payload);
-      processFrames().catch(err => console.error("Render loop error:", err));
+      handleIncomingFramePayload(msg.payload);
+    } else if (msg.type === MessageType.Heartbeat) {
+      continue;
     } else if (msg.type === MessageType.Disconnect) {
       disconnect("Host disconnected the session.");
     } else if (msg.type === MessageType.ClipboardText) {
@@ -1019,7 +1228,10 @@ function resolveHostApproval(approved) {
   if (hostApprovalModal) hostApprovalModal.hidden = true;
   if (approved) {
     hostApproved = true;
+    approvedClientToken = pendingClientToken;
+    pendingClientToken = "";
     isSessionConnected = true;
+    forceNextFrame = true;
     relay?.send(encodeConnectResponse(true, "OK"));
     statusMsg.textContent = `Client connected. Streaming active.`;
     if (!hostActive && (useNativeMacCapture || hostCapture)) {
@@ -1030,6 +1242,8 @@ function resolveHostApproval(approved) {
     );
   } else {
     hostApproved = false;
+    approvedClientToken = "";
+    pendingClientToken = "";
     isSessionConnected = false;
     hostActive = false;
     window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
@@ -1076,6 +1290,19 @@ function injectHostKeyboardPayload(payload) {
   });
 }
 
+function handleHostPeerDisconnect() {
+  hostApproved = false;
+  hostApprovalPending = false;
+  approvedClientToken = "";
+  pendingClientToken = "";
+  isSessionConnected = false;
+  hostActive = false;
+  window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
+  cleanupWebRtcPeerConnection("host-peer-disconnect");
+  if (hostApprovalModal) hostApprovalModal.hidden = true;
+  statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId}`;
+}
+
 function handleHostMessage(event) {
   if (typeof event.data === "string") {
     try {
@@ -1089,14 +1316,39 @@ function handleHostMessage(event) {
   }
   for (const msg of decodeMessages(event.data)) {
     if (msg.type === MessageType.ConnectRequest) {
+      const reqToken = extractConnectToken(msg.payload);
       if (hostApproved) {
-        relay?.send(encodeConnectResponse(false, "Session already active"));
-        continue;
+        if (reqToken && approvedClientToken && reqToken === approvedClientToken) {
+          forceNextFrame = true;
+          relay?.send(encodeConnectResponse(true, "OK"));
+          if (!hostActive && (useNativeMacCapture || hostCapture)) {
+            startHostStreaming();
+          }
+          if (!webrtcPc || webrtcPc.connectionState === "closed" || webrtcPc.connectionState === "failed") {
+            initWebRtcPeerConnection("host", activeSessionId, true).catch((err) =>
+              console.error("[WebRTC] Host reconnect init error:", err)
+            );
+          }
+          continue;
+        }
+        if (webrtcPc && webrtcPc.connectionState === "connected") {
+          relay?.send(encodeConnectResponse(false, "Session already active"));
+          continue;
+        }
+        // Previous controller disappeared without delivering Disconnect -> reset cleanly for new approval
+        hostApproved = false;
+        hostActive = false;
+        approvedClientToken = "";
+        cleanupWebRtcPeerConnection("host-stale-session-reset");
       }
       if (hostApprovalPending) {
+        if (reqToken && pendingClientToken && reqToken === pendingClientToken) {
+          continue; // Retry from same controller while dialog is open
+        }
         relay?.send(encodeConnectResponse(false, "Approval already pending"));
         continue;
       }
+      pendingClientToken = reqToken;
       hostApprovalPending = true;
       if (hostApprovalModal) {
         hostApprovalModal.hidden = false;
@@ -1104,16 +1356,13 @@ function handleHostMessage(event) {
         resolveHostApproval(false);
       }
     } else if (msg.type === MessageType.Disconnect) {
-      hostApproved = false;
-      hostApprovalPending = false;
-      isSessionConnected = false;
-      hostActive = false;
-      window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
-      cleanupWebRtcPeerConnection("host-peer-disconnect");
-      if (hostApprovalModal) hostApprovalModal.hidden = true;
-      statusMsg.textContent = `Controller disconnected. Session ID: ${activeSessionId}`;
+      handleHostPeerDisconnect();
     } else if (!hostApproved) {
       // Strict authorization gate: reject MouseEvent, KeyboardEvent, ClipboardText before approval or after disconnect
+      continue;
+    } else if (msg.type === MessageType.RefreshRequest) {
+      forceNextFrame = true;
+    } else if (msg.type === MessageType.Heartbeat) {
       continue;
     } else if (
       msg.type === MessageType.WebRtcOffer ||
@@ -1159,6 +1408,7 @@ function resizeCanvas() {
 }
 
 async function renderFrame(payload) {
+  if (viewer.hidden || !isSessionConnected) return;
   try {
     const frame = decodeFrame(payload);
     if (!frame) return;
@@ -1243,7 +1493,8 @@ function sendControlPacket(kind, bytes) {
 let lastMouseTime = 0;
 canvas.addEventListener("mousemove", (event) => {
   const now = performance.now();
-  if (now - lastMouseTime < 4) return;
+  const minMouseMs = webrtcControlDc?.readyState === "open" ? 8 : 16;
+  if (now - lastMouseTime < minMouseMs) return;
   lastMouseTime = now;
   const pos = normalizedPosition(event);
   if (pos) sendControlPacket("mouse", encodeMouseMove(pos.x, pos.y));
@@ -1390,26 +1641,42 @@ function disconnect(reason = "") {
   isSessionConnected = false;
   hostApproved = false;
   hostApprovalPending = false;
+  approvedClientToken = "";
+  pendingClientToken = "";
   relayAuthenticated = false;
   if (hostApprovalModal) hostApprovalModal.hidden = true;
   clearTimeout(reconnectTimer);
   reconnectAttempts = 0;
 
-  // 1. Notify host that we are intentionally disconnecting
+  // 1. Notify host/peer that we are intentionally disconnecting
+  const discPkt = encodeMessage(MessageType.Disconnect);
+  let sentDisconnect = false;
+  if (webrtcControlDc && webrtcControlDc.readyState === "open") {
+    try {
+      webrtcControlDc.send(discPkt);
+      sentDisconnect = true;
+    } catch (e) { }
+  }
   if (relay?.readyState === WebSocket.OPEN) {
     try {
-      sendInput(encodeMessage(MessageType.Disconnect));
+      relay.send(discPkt);
+      sentDisconnect = true;
     } catch (e) {
       console.warn("Failed to send disconnect packet:", e);
     }
   }
 
-  // 2. Stop host streaming & cleanup WebRTC if active
+  // 2. Stop host streaming, release keep-awake & cleanup WebRTC if active
   stopHostStreaming();
+  setKeepAwake(false);
   cleanupWebRtcPeerConnection(`disconnect:${reason || "user"}`);
 
-  // 3. Cleanly terminate WebSocket relay
-  closeRelaySocket(`disconnect:${reason || "user"}`);
+  // 3. Cleanly terminate WebSocket relay (briefly defer close so Disconnect frame flushes)
+  closeRelaySocket(`disconnect:${reason || "user"}`, sentDisconnect ? 80 : 0);
+
+  if (isAppFullscreen) {
+    setAppFullscreen(false);
+  }
 
   // 4. Reset session state
   activeSessionId = "";
@@ -1435,8 +1702,57 @@ function disconnect(reason = "") {
 }
 
 let hostActive = false;
-
+let forceNextFrame = true;
 let currentQuality = JPEG_QUALITY;
+
+let webrtcVideoFrameId = 0;
+
+function getWebRtcVideoChunkLimit() {
+  const maxMsgSize = webrtcPc?.sctp?.maxMessageSize || 65536;
+  return Math.max(16_384, Math.min(maxMsgSize, 65_536) - 64);
+}
+
+function canSendVideoViaWebRtc(byteLen) {
+  if (!webrtcVideoDc || webrtcVideoDc.readyState !== "open") return false;
+  if (webrtcVideoDc.bufferedAmount >= 128_000) return false;
+  const maxPayloadPerChunk = getWebRtcVideoChunkLimit() - 5;
+  return Math.ceil(byteLen / maxPayloadPerChunk) <= 255;
+}
+
+function sendVideoFrame(frameBytes) {
+  if (canSendVideoViaWebRtc(frameBytes.byteLength)) {
+    try {
+      const maxSingle = getWebRtcVideoChunkLimit();
+      if (frameBytes.byteLength <= maxSingle) {
+        webrtcVideoDc.send(frameBytes);
+        return true;
+      }
+      const chunkPayloadSize = maxSingle - 5;
+      const chunkCount = Math.ceil(frameBytes.byteLength / chunkPayloadSize);
+      const frameId = (webrtcVideoFrameId = (webrtcVideoFrameId + 1) & 0xFFFF);
+      for (let i = 0; i < chunkCount; i += 1) {
+        const start = i * chunkPayloadSize;
+        const end = Math.min(frameBytes.byteLength, start + chunkPayloadSize);
+        const pkt = new Uint8Array(5 + (end - start));
+        const hdr = new DataView(pkt.buffer);
+        hdr.setUint8(0, VIDEO_CHUNK_MAGIC);
+        hdr.setUint16(1, frameId, true);
+        hdr.setUint8(3, i);
+        hdr.setUint8(4, chunkCount);
+        pkt.set(frameBytes.subarray(start, end), 5);
+        webrtcVideoDc.send(pkt);
+      }
+      return true;
+    } catch (err) {
+      diagLog("WARN", "WebRTC", `gupt-video send failed (${frameBytes.byteLength}B), falling back to relay: ${err?.message || err}`);
+    }
+  }
+  if (relay && relayAuthenticated && relay.readyState === WebSocket.OPEN && relay.bufferedAmount <= MAX_RELAY_BUFFER_BYTES) {
+    relay.send(frameBytes);
+    return true;
+  }
+  return false;
+}
 
 async function hostLoop(video, hostCtx) {
   let isEncoding = false;
@@ -1495,7 +1811,7 @@ async function hostLoop(video, hostCtx) {
 
       if (blob && hostActive) {
         const jpeg = new Uint8Array(await blob.arrayBuffer());
-        relay.send(encodeBrowserFrame(targetWidth, targetHeight, jpeg));
+        sendVideoFrame(encodeBrowserFrame(targetWidth, targetHeight, jpeg));
       }
     } catch (e) {
       console.error("Host encode error:", e);
@@ -1522,26 +1838,39 @@ async function nativeMacHostLoop() {
   const captureNext = async () => {
     if (!hostActive || !hostApproved || !useNativeMacCapture) return;
     if (isCapturing) {
-      scheduleNext();
+      scheduleNext(16);
       return;
     }
 
-    if (!relay || !relayAuthenticated || relay.readyState !== WebSocket.OPEN) {
-      scheduleNext();
+    const videoDcOpen = !!(webrtcVideoDc && webrtcVideoDc.readyState === "open");
+    const relayReady = !!(relay && relayAuthenticated && relay.readyState === WebSocket.OPEN);
+    if (!videoDcOpen && !relayReady) {
+      scheduleNext(FRAME_INTERVAL_MS);
       return;
     }
 
-    if (relay.bufferedAmount > MAX_RELAY_BUFFER_BYTES) {
-      scheduleNext();
+    if (videoDcOpen && webrtcVideoDc.bufferedAmount > 96_000) {
+      scheduleNext(16);
+      return;
+    }
+    if (!videoDcOpen && relayReady && relay.bufferedAmount > MAX_RELAY_BUFFER_BYTES) {
+      scheduleNext(FRAME_INTERVAL_MS);
       return;
     }
 
-    currentQuality = relay.bufferedAmount > 32_000 ? 0.65 : JPEG_QUALITY;
+    const relayCongested = !videoDcOpen && relayReady && relay.bufferedAmount > 32_000;
+    const targetIntervalMs = videoDcOpen ? 16 : (relayCongested ? 35 : 25);
+    currentQuality = videoDcOpen ? 0.68 : (relayCongested ? 0.48 : 0.58);
+    const maxDim = videoDcOpen ? 1440 : (relayCongested ? 1024 : 1280);
+
+    const capT0 = performance.now();
     isCapturing = true;
     try {
       const rawCap = await window.__TAURI__.core.invoke("capture_screen_jpeg", {
         scale: streamScale,
         quality: Math.round(currentQuality * 100),
+        maxDim,
+        force: forceNextFrame,
       });
       const ab = rawCap instanceof ArrayBuffer
         ? rawCap
@@ -1552,7 +1881,10 @@ async function nativeMacHostLoop() {
         const height = view.getUint32(4, true);
         const jpeg = new Uint8Array(ab, 8);
         if (width > 0 && height > 0 && jpeg.byteLength > 0) {
-          relay.send(encodeBrowserFrame(width, height, jpeg));
+          const pkt = encodeBrowserFrame(width, height, jpeg);
+          if (sendVideoFrame(pkt)) {
+            forceNextFrame = false;
+          }
         }
       }
     } catch (e) {
@@ -1560,19 +1892,21 @@ async function nativeMacHostLoop() {
       reportError("host-native-capture", e);
     } finally {
       isCapturing = false;
-      scheduleNext();
+      const elapsed = Math.round(performance.now() - capT0);
+      scheduleNext(Math.max(2, targetIntervalMs - elapsed));
     }
   };
 
-  const scheduleNext = () => {
+  const scheduleNext = (delayMs = 16) => {
     if (!hostActive || !useNativeMacCapture) return;
-    setTimeout(captureNext, FRAME_INTERVAL_MS);
+    setTimeout(captureNext, delayMs);
   };
 
-  scheduleNext();
+  scheduleNext(0);
 }
 
 function startHostStreaming() {
+  forceNextFrame = true;
   if (useNativeMacCapture) {
     hostActive = true;
     nativeMacHostLoop();
@@ -1606,6 +1940,7 @@ function startHostStreaming() {
 function stopHostStreaming() {
   hostActive = false;
   useNativeMacCapture = false;
+  setKeepAwake(false);
   window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => {});
   hostCapture?.getTracks().forEach((track) => track.stop());
   hostCapture = null;
@@ -1763,8 +2098,14 @@ function errorMessage(err) {
 setMode("client");
 
 setInterval(() => {
+  const hb = encodeMessage(MessageType.Heartbeat);
   if (relayAuthenticated && relay?.readyState === WebSocket.OPEN) {
-    sendInput(encodeMessage(MessageType.Heartbeat));
+    sendInput(hb);
+  }
+  if ((isSessionConnected || hostApproved) && webrtcControlDc?.readyState === "open") {
+    try {
+      webrtcControlDc.send(hb);
+    } catch (e) { }
   }
 }, 2000);
 
@@ -1789,12 +2130,13 @@ setInterval(() => {
 
 // Watchdog to immediately alert user if stream stalls
 setInterval(() => {
-  if (viewer.hidden || relay?.readyState !== WebSocket.OPEN || !isSessionConnected) {
+  const hasTransport = relay?.readyState === WebSocket.OPEN || webrtcVideoDc?.readyState === "open";
+  if (viewer.hidden || !hasTransport || !isSessionConnected) {
     if (freezeBanner) freezeBanner.hidden = true;
     return;
   }
   const now = Date.now();
-  if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 3500) {
+  if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 6500) {
     const elapsedSec = Math.round((now - lastFrameReceivedAt) / 1000);
     if (freezeBanner) {
       if (freezeBannerText) {

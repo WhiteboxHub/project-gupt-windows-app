@@ -11,16 +11,38 @@ use serde::Serialize;
 use std::{
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const MOUSE_BUTTON_MOVE_ONLY: u8 = 255;
+static FORCE_CAPTURE_NEXT: AtomicBool = AtomicBool::new(false);
 
 lazy_static! {
     static ref INPUT: Mutex<Option<Enigo>> = Mutex::new(None);
     static ref DIAG_LOG_MTX: Mutex<()> = Mutex::new(());
     static ref MAC_MODIFIERS: Mutex<MacModifierState> = Mutex::new(MacModifierState::default());
+    static ref LAST_CAPTURE_SIG: Mutex<(u64, u32, u32, u128)> = Mutex::new((0, 0, 0, 0));
+}
+
+fn update_keep_awake(active: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        return platform::macos::set_keep_awake(active);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = active;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn set_keep_awake(active: bool) -> Result<(), String> {
+    update_keep_awake(active)
 }
 
 #[derive(Serialize)]
@@ -75,31 +97,67 @@ fn request_macos_permissions() -> MacPermissionsDto {
 }
 
 #[tauri::command]
-fn capture_screen_jpeg(scale: Option<f32>, quality: Option<u8>) -> Result<tauri::ipc::Response, String> {
+async fn capture_screen_jpeg(
+    scale: Option<f32>,
+    quality: Option<u8>,
+    max_dim: Option<u32>,
+    force: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
     #[cfg(target_os = "macos")]
     {
-        let (src_w, src_h, bgra) = platform::macos::capture_main_display_bgra()?;
-        let scale_clamped = scale.unwrap_or(1.0).clamp(0.25, 1.0);
-        let quality_clamped = quality.unwrap_or(76).clamp(30, 95);
-        let (dst_w, dst_h, rgb) = scale_bgra_to_rgb(&bgra, src_w, src_h, scale_clamped, 1920);
+        let payload = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let (src_w, src_h, bgra) = platform::macos::capture_main_display_bgra()?;
+            let scale_clamped = scale.unwrap_or(1.0).clamp(0.25, 1.0);
+            let quality_clamped = quality.unwrap_or(65).clamp(30, 95);
+            let max_dim_clamped = max_dim.unwrap_or(1440).clamp(640, 1920);
+            let (dst_w, dst_h, rgb) = scale_bgra_to_rgb(&bgra, src_w, src_h, scale_clamped, max_dim_clamped);
 
-        let mut payload = Vec::with_capacity(8 + (dst_w as usize * dst_h as usize) / 4);
-        payload.extend_from_slice(&dst_w.to_le_bytes());
-        payload.extend_from_slice(&dst_h.to_le_bytes());
+            let now = unix_millis();
+            let hash = fast_sample_hash(&rgb);
+            let force_frame = force.unwrap_or(false) || FORCE_CAPTURE_NEXT.swap(false, Ordering::AcqRel);
+            if !force_frame {
+                if let Ok(mut last) = LAST_CAPTURE_SIG.lock() {
+                    if last.0 == hash && last.1 == dst_w && last.2 == dst_h && now.saturating_sub(last.3) < 800 {
+                        return Ok(Vec::new());
+                    }
+                    *last = (hash, dst_w, dst_h, now);
+                }
+            } else if let Ok(mut last) = LAST_CAPTURE_SIG.lock() {
+                *last = (hash, dst_w, dst_h, now);
+            }
 
-        let encoder = JpegEncoder::new_with_quality(&mut payload, quality_clamped);
-        encoder
-            .write_image(&rgb, dst_w, dst_h, ExtendedColorType::Rgb8)
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+            let mut payload = Vec::with_capacity(8 + (dst_w as usize * dst_h as usize) / 6);
+            payload.extend_from_slice(&dst_w.to_le_bytes());
+            payload.extend_from_slice(&dst_h.to_le_bytes());
+
+            let encoder = JpegEncoder::new_with_quality(&mut payload, quality_clamped);
+            encoder
+                .write_image(&rgb, dst_w, dst_h, ExtendedColorType::Rgb8)
+                .map_err(|e| format!("JPEG encode failed: {e}"))?;
+
+            Ok(payload)
+        })
+        .await
+        .map_err(|e| format!("Capture worker failed: {e}"))??;
 
         return Ok(tauri::ipc::Response::new(payload));
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (scale, quality);
+        let _ = (scale, quality, max_dim, force);
         Err("Native capture_screen_jpeg is only implemented for macOS".to_string())
     }
+}
+
+#[tauri::command]
+fn set_fullscreen(window: tauri::Window, fullscreen: bool) -> Result<(), String> {
+    window.set_fullscreen(fullscreen).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn is_fullscreen(window: tauri::Window) -> Result<bool, String> {
+    window.is_fullscreen().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -208,6 +266,9 @@ fn inject_mouse(
                     click_ev.post(CGEventTapLocation::HID);
                 }
             }
+            if button != MOUSE_BUTTON_MOVE_ONLY || wheel_delta != 0 {
+                FORCE_CAPTURE_NEXT.store(true, Ordering::Release);
+            }
         }
         let _ = window;
         return Ok(());
@@ -270,6 +331,7 @@ fn inject_keyboard(keycode: u16, is_down: bool) -> Result<(), String> {
                 if let Ok(ev) = CGEvent::new_keyboard_event(source, mac_code as CGKeyCode, is_down) {
                     ev.set_flags(mod_flags);
                     ev.post(CGEventTapLocation::HID);
+                    FORCE_CAPTURE_NEXT.store(true, Ordering::Release);
                     return Ok(());
                 }
             }
@@ -414,8 +476,16 @@ fn main() {
             save_error_report,
             append_diag_logs,
             read_clipboard,
-            write_clipboard
+            write_clipboard,
+            set_fullscreen,
+            is_fullscreen,
+            set_keep_awake
         ])
+        .on_window_event(|_window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = update_keep_awake(false);
+            }
+        })
         .run(tauri::generate_context!())
         .expect("failed to run Gupt desktop app");
 }
@@ -570,15 +640,17 @@ fn scale_bgra_to_rgb(
     let dst_w = target_w as u32;
     let dst_h = target_h as u32;
     let mut rgb = vec![0u8; dst_w as usize * dst_h as usize * 3];
+    let sx_offsets: Vec<usize> = (0..dst_w)
+        .map(|dx| (((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize) * 4)
+        .collect();
 
     for dy in 0..dst_h {
         let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
         let dst_row = dy as usize * dst_w as usize * 3;
         let src_row = sy * src_w as usize * 4;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
-            let s = src_row + sx * 4;
-            let d = dst_row + dx as usize * 3;
+        for (dx, &sx_off) in sx_offsets.iter().enumerate() {
+            let s = src_row + sx_off;
+            let d = dst_row + dx * 3;
             rgb[d] = bgra[s + 2];     // R
             rgb[d + 1] = bgra[s + 1]; // G
             rgb[d + 2] = bgra[s];     // B
@@ -586,6 +658,18 @@ fn scale_bgra_to_rgb(
     }
 
     (dst_w, dst_h, rgb)
+}
+
+fn fast_sample_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let step = 16;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        i += step;
+    }
+    hash ^ (bytes.len() as u64)
 }
 
 fn windows_virtual_key_to_enigo_key(keycode: u16) -> Option<Key> {

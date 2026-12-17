@@ -4,7 +4,7 @@ use crate::types::{DesktopFrame, DirtyRegion, InputEvent, MouseButton, PixelForm
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
-use core_foundation::string::CFString;
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
@@ -12,6 +12,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -24,6 +25,48 @@ extern "C" {
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPMAssertionCreateWithName(
+        assertion_type: CFStringRef,
+        assertion_level: u32,
+        assertion_name: CFStringRef,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+static KEEP_AWAKE_ASSERTION: Mutex<Option<u32>> = Mutex::new(None);
+
+/// Prevents macOS idle/display sleep while an active remote session is running.
+pub fn set_keep_awake(active: bool) -> Result<(), String> {
+    let mut guard = KEEP_AWAKE_ASSERTION
+        .lock()
+        .map_err(|_| "keep-awake lock was poisoned".to_string())?;
+    if active {
+        if guard.is_none() {
+            let assertion_type = CFString::from_static_string("PreventUserIdleDisplaySleep");
+            let assertion_name = CFString::from_static_string("Gupt Remote Desktop active session");
+            let mut id: u32 = 0;
+            let rc = unsafe {
+                IOPMAssertionCreateWithName(
+                    assertion_type.as_concrete_TypeRef(),
+                    255, // kIOPMAssertionLevelOn
+                    assertion_name.as_concrete_TypeRef(),
+                    &mut id,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("IOPMAssertionCreateWithName failed: {rc}"));
+            }
+            *guard = Some(id);
+        }
+    } else if let Some(id) = guard.take() {
+        let _ = unsafe { IOPMAssertionRelease(id) };
+    }
+    Ok(())
 }
 
 pub fn has_screen_capture_permission() -> bool {
