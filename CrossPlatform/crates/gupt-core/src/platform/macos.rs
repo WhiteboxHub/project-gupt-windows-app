@@ -176,6 +176,118 @@ pub fn capture_main_display_bgra() -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width as u32, height as u32, out))
 }
 
+/// Scales a raw CoreGraphics BGRA buffer directly to packed RGB with 2x2 box averaging when downscaling.
+pub fn scale_raw_bgra_to_rgb(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    bytes_per_row: usize,
+    bytes_per_pixel: usize,
+    scale: f32,
+    max_dim: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if src_w == 0 || src_h == 0 || bytes_per_pixel < 3 {
+        return Err("Unsupported capture buffer dimensions".to_string());
+    }
+    let required_src = (src_h.saturating_sub(1)) * bytes_per_row + src_w * bytes_per_pixel;
+    if src.len() < required_src {
+        return Err("Captured CGImage buffer was smaller than expected".to_string());
+    }
+
+    let mut target_w = (src_w as f32 * scale).round().max(1.0);
+    let mut target_h = (src_h as f32 * scale).round().max(1.0);
+    if target_w > max_dim as f32 || target_h > max_dim as f32 {
+        let factor = (max_dim as f32 / target_w).min(max_dim as f32 / target_h);
+        target_w = (target_w * factor).round().max(1.0);
+        target_h = (target_h * factor).round().max(1.0);
+    }
+
+    let dst_w = target_w as usize;
+    let dst_h = target_h as usize;
+    let mut rgb = vec![0u8; dst_w * dst_h * 3];
+    let downscale_x = dst_w < src_w;
+    let downscale_y = dst_h < src_h;
+
+    let sx_offsets: Vec<(usize, usize)> = (0..dst_w)
+        .map(|dx| {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
+            let sx1 = if downscale_x { (sx + 1).min(src_w - 1) } else { sx };
+            (sx * bytes_per_pixel, sx1 * bytes_per_pixel)
+        })
+        .collect();
+
+    if downscale_x || downscale_y {
+        for dy in 0..dst_h {
+            let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
+            let sy1 = if downscale_y { (sy + 1).min(src_h - 1) } else { sy };
+            let row0 = sy * bytes_per_row;
+            let row1 = sy1 * bytes_per_row;
+            let dst_row = dy * dst_w * 3;
+            for (dx, &(ox0, ox1)) in sx_offsets.iter().enumerate() {
+                let s00 = row0 + ox0;
+                let s10 = row0 + ox1;
+                let s01 = row1 + ox0;
+                let s11 = row1 + ox1;
+                let d = dst_row + dx * 3;
+                rgb[d] = ((src[s00 + 2] as u16 + src[s10 + 2] as u16 + src[s01 + 2] as u16 + src[s11 + 2] as u16 + 2) >> 2) as u8;
+                rgb[d + 1] = ((src[s00 + 1] as u16 + src[s10 + 1] as u16 + src[s01 + 1] as u16 + src[s11 + 1] as u16 + 2) >> 2) as u8;
+                rgb[d + 2] = ((src[s00] as u16 + src[s10] as u16 + src[s01] as u16 + src[s11] as u16 + 2) >> 2) as u8;
+            }
+        }
+    } else {
+        for dy in 0..dst_h {
+            let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
+            let src_row = sy * bytes_per_row;
+            let dst_row = dy * dst_w * 3;
+            for (dx, &(ox0, _)) in sx_offsets.iter().enumerate() {
+                let s = src_row + ox0;
+                let d = dst_row + dx * 3;
+                rgb[d] = src[s + 2];
+                rgb[d + 1] = src[s + 1];
+                rgb[d + 2] = src[s];
+            }
+        }
+    }
+
+    Ok((dst_w as u32, dst_h as u32, rgb))
+}
+
+/// Captures and downscales the main display directly into packed RGB without full-frame intermediate copies.
+pub fn capture_main_display_scaled_rgb(scale: f32, max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    if !has_screen_capture_permission() {
+        return Err(
+            "Screen Recording permission is not granted. Enable Gupt in System Settings -> Privacy & Security -> Screen Recording."
+                .to_string(),
+        );
+    }
+
+    let display = CGDisplay::main();
+    let img = display.image().ok_or_else(|| {
+        "Failed to capture main display image (check Screen Recording permission)".to_string()
+    })?;
+
+    let width = img.width();
+    let height = img.height();
+    let bytes_per_row = img.bytes_per_row();
+    let bits_per_pixel = img.bits_per_pixel();
+    if width == 0 || height == 0 || bits_per_pixel < 24 {
+        return Err(format!(
+            "Unsupported captured frame dimensions or depth: {width}x{height} @ {bits_per_pixel}bpp"
+        ));
+    }
+
+    let cf_data = img.data();
+    scale_raw_bgra_to_rgb(
+        cf_data.bytes(),
+        width,
+        height,
+        bytes_per_row,
+        bits_per_pixel / 8,
+        scale,
+        max_dim,
+    )
+}
+
 pub struct MacOsBackend {
     capture_started: bool,
     last_cursor: CGPoint,
@@ -329,5 +441,24 @@ impl PlatformBackend for MacOsBackend {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_raw_bgra_to_rgb;
+
+    #[test]
+    fn downscales_with_box_filter_and_swaps_bgra_to_rgb() {
+        // 2x2 BGRA image -> 1x1 average RGB
+        let bgra = vec![
+            10, 20, 30, 255, // (0,0)
+            30, 40, 50, 255, // (1,0)
+            10, 20, 30, 255, // (0,1)
+            30, 40, 50, 255, // (1,1)
+        ];
+        let (w, h, rgb) = scale_raw_bgra_to_rgb(&bgra, 2, 2, 8, 4, 0.5, 1920).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgb, vec![40, 30, 20]);
     }
 }

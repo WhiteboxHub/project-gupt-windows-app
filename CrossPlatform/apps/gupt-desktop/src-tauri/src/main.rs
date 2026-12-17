@@ -15,7 +15,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Emitter, Manager,
 };
 
 const MOUSE_BUTTON_MOVE_ONLY: u8 = 255;
@@ -102,15 +107,20 @@ async fn capture_screen_jpeg(
     quality: Option<u8>,
     max_dim: Option<u32>,
     force: Option<bool>,
+    delay_ms: Option<u64>,
 ) -> Result<tauri::ipc::Response, String> {
     #[cfg(target_os = "macos")]
     {
+        let wait_ms = delay_ms.unwrap_or(0).min(100);
         let payload = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            let (src_w, src_h, bgra) = platform::macos::capture_main_display_bgra()?;
+            if wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
             let scale_clamped = scale.unwrap_or(1.0).clamp(0.25, 1.0);
             let quality_clamped = quality.unwrap_or(65).clamp(30, 95);
             let max_dim_clamped = max_dim.unwrap_or(1440).clamp(640, 1920);
-            let (dst_w, dst_h, rgb) = scale_bgra_to_rgb(&bgra, src_w, src_h, scale_clamped, max_dim_clamped);
+            let (dst_w, dst_h, rgb) =
+                platform::macos::capture_main_display_scaled_rgb(scale_clamped, max_dim_clamped)?;
 
             let now = unix_millis();
             let hash = fast_sample_hash(&rgb);
@@ -145,9 +155,42 @@ async fn capture_screen_jpeg(
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (scale, quality, max_dim, force);
+        let _ = (scale, quality, max_dim, force, delay_ms);
         Err("Native capture_screen_jpeg is only implemented for macOS".to_string())
     }
+}
+
+fn apply_host_background_mode(app: &tauri::AppHandle, hidden: bool) {
+    if hidden {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        }
+        if let Some(tray) = app.tray_by_id("gupt-tray") {
+            let _ = tray.set_visible(true);
+        }
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        }
+        if let Some(tray) = app.tray_by_id("gupt-tray") {
+            let _ = tray.set_visible(false);
+        }
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+#[tauri::command]
+fn set_host_background_mode(app: tauri::AppHandle, hidden: bool) -> Result<(), String> {
+    apply_host_background_mode(&app, hidden);
+    Ok(())
 }
 
 #[tauri::command]
@@ -464,6 +507,34 @@ fn main() {
         println!("[Gupt-Rust] Diagnostic log file: {}", log_dir.join("session.log").display());
     }
     tauri::Builder::default()
+        .setup(|app| {
+            let show_item = MenuItem::with_id(app, "show_gupt", "Show Gupt", true, None::<&str>)?;
+            let stop_item = MenuItem::with_id(app, "stop_hosting", "Stop Hosting", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit_gupt", "Quit Gupt", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &stop_item, &quit_item])?;
+
+            let mut builder = TrayIconBuilder::with_id("gupt-tray")
+                .menu(&tray_menu)
+                .tooltip("Gupt Remote Desktop")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show_gupt" => apply_host_background_mode(app, false),
+                    "stop_hosting" => {
+                        apply_host_background_mode(app, false);
+                        let _ = app.emit("gupt-tray-stop-hosting", ());
+                    }
+                    "quit_gupt" => {
+                        let _ = update_keep_awake(false);
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon).icon_as_template(true);
+            }
+            let tray = builder.build(app)?;
+            let _ = tray.set_visible(false);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             platform_capabilities,
             check_macos_permissions,
@@ -479,7 +550,8 @@ fn main() {
             write_clipboard,
             set_fullscreen,
             is_fullscreen,
-            set_keep_awake
+            set_keep_awake,
+            set_host_background_mode
         ])
         .on_window_event(|_window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
