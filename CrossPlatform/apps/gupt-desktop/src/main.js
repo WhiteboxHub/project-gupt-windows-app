@@ -1795,7 +1795,7 @@ let forceNextFrame = true;
 let currentQuality = JPEG_QUALITY;
 
 let webrtcVideoFrameId = 0;
-let abrScore = 0.85;
+let abrScore = 0.90;
 let lastAckedFrameSeq = 0;
 let smoothedRttMs = 35;
 const sentFrameTimes = new Map();
@@ -1822,29 +1822,29 @@ function noteFrameAck(payload) {
   }
 }
 
-function getAdaptiveProfile(usingWebRtc, txBuffered, lastEncodeMs) {
+function getAdaptiveProfile(usingWebRtc, txBuffered) {
   const inFlight = Math.max(0, hostFrameSeq - lastAckedFrameSeq);
-  const ceiling = usingWebRtc ? 1.0 : 0.65;
-  if (txBuffered > 64_000 || inFlight >= 4 || smoothedRttMs > 180 || lastEncodeMs > 45) {
+  const ceiling = usingWebRtc ? 1.0 : 0.75;
+  if (txBuffered > 64_000 || inFlight >= 4 || smoothedRttMs > 260) {
     abrScore = Math.max(0.0, abrScore - 0.16);
-  } else if (txBuffered > 24_000 || inFlight >= 3 || smoothedRttMs > 110 || lastEncodeMs > 30) {
-    abrScore = Math.max(0.0, abrScore - 0.07);
-  } else if (txBuffered < 16_000 && inFlight <= 2 && smoothedRttMs < 90 && lastEncodeMs < 24) {
-    abrScore = Math.min(ceiling, abrScore + 0.04);
+  } else if (txBuffered > 24_000 || inFlight >= 3 || smoothedRttMs > 180) {
+    abrScore = Math.max(0.0, abrScore - 0.06);
+  } else if (txBuffered < 16_000 && inFlight <= 2 && smoothedRttMs < 150) {
+    abrScore = Math.min(ceiling, abrScore + 0.05);
   } else {
     abrScore = Math.min(ceiling, abrScore);
   }
 
   if (abrScore >= 0.75) {
-    return { maxDim: 1440, quality: 0.72, intervalMs: 14 };
+    return { maxDim: 1680, quality: 0.78, intervalMs: 14 };
   }
   if (abrScore >= 0.50) {
-    return { maxDim: 1280, quality: 0.62, intervalMs: 18 };
+    return { maxDim: 1440, quality: 0.68, intervalMs: 18 };
   }
   if (abrScore >= 0.25) {
-    return { maxDim: 1080, quality: 0.54, intervalMs: 24 };
+    return { maxDim: 1280, quality: 0.58, intervalMs: 24 };
   }
-  return { maxDim: 900, quality: 0.48, intervalMs: 30 };
+  return { maxDim: 1152, quality: 0.50, intervalMs: 30 };
 }
 
 function getWebRtcVideoChunkLimit() {
@@ -1975,7 +1975,6 @@ let hostVideo = null;
 
 async function nativeMacHostLoop() {
   let nextDelayMs = 0;
-  let lastEncodeMs = 10;
 
   while (hostActive && hostApproved && useNativeMacCapture) {
     const videoDcOpen = isWebRtcTransportHealthy() && !!(webrtcVideoDc && webrtcVideoDc.readyState === "open");
@@ -1995,7 +1994,7 @@ async function nativeMacHostLoop() {
       continue;
     }
 
-    const profile = getAdaptiveProfile(videoDcOpen, txBuffered, lastEncodeMs);
+    const profile = getAdaptiveProfile(videoDcOpen, txBuffered);
     currentQuality = profile.quality;
     const capT0 = performance.now();
     try {
@@ -2027,14 +2026,13 @@ async function nativeMacHostLoop() {
       reportError("host-native-capture", e);
     }
     const workMs = Math.max(0, Math.round(performance.now() - capT0) - nextDelayMs);
-    lastEncodeMs = workMs;
     nextDelayMs = Math.max(2, profile.intervalMs - workMs);
   }
 }
 
 function startHostStreaming() {
   forceNextFrame = true;
-  abrScore = 0.85;
+  abrScore = 0.90;
   lastAckedFrameSeq = hostFrameSeq;
   sentFrameTimes.clear();
   if (useNativeMacCapture) {
