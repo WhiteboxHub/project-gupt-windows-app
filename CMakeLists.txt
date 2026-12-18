@@ -13,7 +13,7 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Group core dependencies
-set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi comctl32 winhttp)
+set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi comctl32 winhttp ole32 oleaut32 advapi32 bcrypt)
 
 # Include directories
 set(CORE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
@@ -27,6 +27,12 @@ add_executable(Gupt WIN32
     Shared/Protocol.h
     Core/Capture/ScreenCapturer.h
     Core/Capture/ScreenCapturer.cpp
+    Core/Capture/ScreenshotService.h
+    Core/Capture/ScreenshotService.cpp
+    Core/IPC/NamedPipeBridge.h
+    Core/IPC/NamedPipeBridge.cpp
+    Core/Lifecycle/BackendProcessManager.h
+    Core/Lifecycle/BackendProcessManager.cpp
     Core/Input/InputInjector.h
     Core/Input/InputInjector.cpp
     Core/Network/TcpNetwork.h
@@ -36,6 +42,40 @@ add_executable(Gupt WIN32
 target_include_directories(Gupt PRIVATE ${CORE_INCLUDES})
 target_link_libraries(Gupt PRIVATE ${WINDOWS_LIBS})
 set_property(TARGET Gupt PROPERTY FOLDER "Applications")
+
+# ════════════════════════════════════════════════════════
+#   Stage 4 IPC Tests
+# ════════════════════════════════════════════════════════
+add_executable(GuptStage4Tests
+    Tests/GuptStage4Tests.cpp
+    Core/Capture/ScreenshotService.h
+    Core/Capture/ScreenshotService.cpp
+    Core/IPC/NamedPipeBridge.h
+    Core/IPC/NamedPipeBridge.cpp
+)
+target_include_directories(GuptStage4Tests PRIVATE ${CORE_INCLUDES})
+target_link_libraries(GuptStage4Tests PRIVATE advapi32 bcrypt ole32 oleaut32 windowscodecs)
+set_property(TARGET GuptStage4Tests PROPERTY FOLDER "Tests")
+
+add_executable(GuptBridgeHarness
+    Tests/GuptBridgeHarness.cpp
+    Core/Capture/ScreenshotService.h
+    Core/Capture/ScreenshotService.cpp
+    Core/IPC/NamedPipeBridge.h
+    Core/IPC/NamedPipeBridge.cpp
+)
+target_include_directories(GuptBridgeHarness PRIVATE ${CORE_INCLUDES})
+target_link_libraries(GuptBridgeHarness PRIVATE advapi32 bcrypt ole32 oleaut32 windowscodecs)
+set_property(TARGET GuptBridgeHarness PROPERTY FOLDER "Tests")
+
+add_executable(GuptPhase3Tests
+    Tests/GuptPhase3Tests.cpp
+    Core/Lifecycle/BackendProcessManager.h
+    Core/Lifecycle/BackendProcessManager.cpp
+)
+target_include_directories(GuptPhase3Tests PRIVATE ${CORE_INCLUDES})
+target_link_libraries(GuptPhase3Tests PRIVATE winhttp bcrypt user32)
+set_property(TARGET GuptPhase3Tests PROPERTY FOLDER "Tests")
 
 # ════════════════════════════════════════════════════════
 #   Legacy split executables (kept for development only)
