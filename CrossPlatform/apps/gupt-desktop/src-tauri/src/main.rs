@@ -117,8 +117,8 @@ async fn capture_screen_jpeg(
                 std::thread::sleep(Duration::from_millis(wait_ms));
             }
             let scale_clamped = scale.unwrap_or(1.0).clamp(0.25, 1.0);
-            let quality_clamped = quality.unwrap_or(82).clamp(30, 95);
-            let max_dim_clamped = max_dim.unwrap_or(1920).clamp(640, 2560);
+            let quality_clamped = quality.unwrap_or(65).clamp(30, 95);
+            let max_dim_clamped = max_dim.unwrap_or(1440).clamp(640, 1920);
             let (dst_w, dst_h, rgb) =
                 platform::macos::capture_main_display_scaled_rgb(scale_clamped, max_dim_clamped)?;
 
