@@ -103,3 +103,16 @@ The application features a modern, branded Win32 UI with:
 - Custom **Glassmorphism-inspired** Sidebar
 - **Smooth Animations** for UI transitions
 - **High-contrast, eye-friendly** dark mode palette
+
+## Session recording (client)
+
+Open the sidebar and switch **Recording** ON. While connected and the remote screen is live, the client records it
+automatically (H.264 MP4, 15 fps) and stops on disconnect, switching OFF, or closing the app.
+Files are saved to `Downloads\Gupt\YYYY-MM-DD HH-MM-SS.mp4`.
+
+Audio is captured on the client PC and stored as an AAC track in the same file. The **Audio** button in the sidebar
+cycles through *Mic + System*, *Mic only*, *System only* and *Off* (locked while recording). *System* means whatever
+the client PC is playing (e.g. the other people in a call). Use headphones to avoid recording the call twice.
+If a source is unavailable (e.g. microphone blocked in Windows privacy settings) a note appears and recording continues.
+
+While recording, the host shows a small red dot at the left edge of its screen.

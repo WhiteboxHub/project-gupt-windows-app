@@ -31,10 +31,14 @@ add_executable(Gupt WIN32
     Core/Input/InputInjector.cpp
     Core/Network/TcpNetwork.h
     Core/Network/TcpNetwork.cpp
+    Core/Recording/ScreenRecorder.h
+    Core/Recording/ScreenRecorder.cpp
+    Core/Recording/AudioCapture.h
+    Core/Recording/AudioCapture.cpp
     resources.rc
 )
 target_include_directories(Gupt PRIVATE ${CORE_INCLUDES})
-target_link_libraries(Gupt PRIVATE ${WINDOWS_LIBS})
+target_link_libraries(Gupt PRIVATE ${WINDOWS_LIBS} mfplat mfreadwrite mfuuid shell32 ole32)
 set_property(TARGET Gupt PROPERTY FOLDER "Applications")
 
 # ════════════════════════════════════════════════════════
