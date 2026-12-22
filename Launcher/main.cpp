@@ -223,6 +223,7 @@ static const UINT WM_APP_AI_PANEL_READY = WM_APP + 101;
 static const UINT WM_APP_BACKEND_READY = WM_APP + 102;
 static const UINT WM_APP_BACKEND_STATUS = WM_APP + 103;
 static const UINT WM_APP_SET_TITLE = WM_APP + 104;
+static const UINT WM_APP_AI_FOCUSED = WM_APP + 105;
 static const UINT WM_APP_CHILD_BACKEND_RECONNECTED = WM_APP + 102; // Sent to g_AiChildHwnd
 static const UINT WM_APP_CHILD_CLEAR_FOCUS = WM_APP + 103;         // Sent to g_AiChildHwnd
 static const int kSplitterWidth = 12;
@@ -232,6 +233,10 @@ static int g_AiPanelWidth = 440;
 static bool g_AiPanelVisible = true;
 static bool g_EnableAiPanel = true;
 static bool g_SplitterDragging = false;
+static bool g_ViewerFocused = false;
+static bool g_RemoteLeftDown = false;
+static bool g_RemoteRightDown = false;
+static std::vector<uint16_t> g_PressedRemoteKeys;
 static HWND g_ClientMainHwnd = NULL;
 static HWND g_AiChildHwnd = NULL;
 static HANDLE g_AiChildProcess = NULL;
@@ -305,23 +310,144 @@ static void LayoutAiPanel(HWND hWnd, bool force = false) {
     }
 }
 
+static void PushEv(std::vector<uint8_t> m);
+
+static void ReleasePressedRemoteInputs() {
+    if (g_RemoteLeftDown) {
+        g_RemoteLeftDown = false;
+        if (g_IsConnected) {
+            PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, gupt::shared::MouseEvent{0.5f, 0.5f, 0, false, 0}));
+        }
+    }
+    if (g_RemoteRightDown) {
+        g_RemoteRightDown = false;
+        if (g_IsConnected) {
+            PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, gupt::shared::MouseEvent{0.5f, 0.5f, 1, false, 0}));
+        }
+    }
+    if (!g_PressedRemoteKeys.empty()) {
+        for (uint16_t vk : g_PressedRemoteKeys) {
+            if (g_IsConnected) {
+                gupt::shared::KeyboardEvent ke = {vk, false};
+                PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::KeyboardEvent, ke));
+            }
+        }
+        g_PressedRemoteKeys.clear();
+    }
+}
+
+static void ClearViewerFocus(HWND hWnd) {
+    g_ViewerFocused = false;
+    if (!g_SplitterDragging && GetCapture() == hWnd) {
+        ReleaseCapture();
+    }
+    ReleasePressedRemoteInputs();
+}
+
 static void FocusViewerWindow(HWND hWnd) {
-    // Asynchronous focus transition without cross-process AttachThreadInput deadlock risk
+    // Brief attach only for SetFocus handoff across Win32 processes, then detach immediately
     if (g_AiChildHwnd && IsWindow(g_AiChildHwnd)) {
         PostMessageW(g_AiChildHwnd, WM_APP_CHILD_CLEAR_FOCUS, 0, 0);
+        DWORD curTid = GetCurrentThreadId();
+        DWORD aiTid = GetWindowThreadProcessId(g_AiChildHwnd, NULL);
+        if (aiTid != 0 && aiTid != curTid) {
+            AttachThreadInput(curTid, aiTid, TRUE);
+            SetFocus(hWnd);
+            AttachThreadInput(curTid, aiTid, FALSE);
+        } else {
+            SetFocus(hWnd);
+        }
+    } else {
+        SetFocus(hWnd);
     }
-    SetFocus(hWnd);
+    g_ViewerFocused = true;
 }
 
 static bool IsAiPanelFocused(HWND hViewerWnd) {
     if (!g_AiChildHwnd || !IsWindow(g_AiChildHwnd) || !g_AiPanelVisible) return false;
-    if (GetForegroundWindow() != hViewerWnd) return false;
-    GUITHREADINFO gti{};
-    gti.cbSize = sizeof(GUITHREADINFO);
-    if (GetGUIThreadInfo(0, &gti) && gti.hwndFocus != NULL) {
-        return (gti.hwndFocus == g_AiChildHwnd) || (IsChild(g_AiChildHwnd, gti.hwndFocus) == TRUE);
+    HWND fgWnd = GetForegroundWindow();
+    if (fgWnd == NULL) return false;
+    DWORD aiPid = 0;
+    GetWindowThreadProcessId(g_AiChildHwnd, &aiPid);
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fgWnd, &fgPid);
+    if (fgPid != 0 && fgPid == aiPid) {
+        return true; // AI dialog or QComboBox popup is active foreground window
+    }
+    if (fgWnd != hViewerWnd) return false;
+    GUITHREADINFO fgGti{};
+    fgGti.cbSize = sizeof(GUITHREADINFO);
+    if (GetGUIThreadInfo(0, &fgGti) && fgGti.hwndFocus != NULL) {
+        if (fgGti.hwndFocus == g_AiChildHwnd || IsChild(g_AiChildHwnd, fgGti.hwndFocus) == TRUE) {
+            return true;
+        }
     }
     return false;
+}
+
+static RECT ComputeRemoteImageRect(int winW, int winH, int viewerW, uint32_t frameW, uint32_t frameH) {
+    RECT rc{0, 0, 0, 0};
+    if (viewerW <= 0 || winW <= 0 || winH <= 0 || frameW == 0 || frameH == 0) {
+        return rc;
+    }
+    int maxW = (std::min)(viewerW, winW);
+    float ha = static_cast<float>(frameW) / static_cast<float>(frameH);
+    float ca = static_cast<float>(maxW) / static_cast<float>(winH);
+    int destW = 0, destH = 0, destX = 0, destY = 0;
+    if (ca > ha) {
+        destH = winH;
+        destW = static_cast<int>(winH * ha);
+        destX = (maxW - destW) / 2;
+        destY = 0;
+    } else {
+        destW = maxW;
+        destH = static_cast<int>(maxW / ha);
+        destX = 0;
+        destY = (winH - destH) / 2;
+    }
+    if (destW <= 0 || destH <= 0) return rc;
+    rc.left = (std::max)(0, destX);
+    rc.top = (std::max)(0, destY);
+    rc.right = (std::min)(maxW, destX + destW);
+    rc.bottom = (std::min)(winH, destY + destH);
+    return rc;
+}
+
+static bool IsPointInAiChildWindow(HWND hWnd, POINT clientPt) {
+    if (!g_EnableAiPanel || !g_AiPanelVisible || !g_AiChildHwnd || !IsWindow(g_AiChildHwnd)) {
+        return false;
+    }
+    RECT aiScreenRc{};
+    if (GetWindowRect(g_AiChildHwnd, &aiScreenRc)) {
+        POINT sp = clientPt;
+        ClientToScreen(hWnd, &sp);
+        if (PtInRect(&aiScreenRc, sp)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsViewerPointTarget(HWND hWnd, POINT clientPt, RECT* outDestRect) {
+    if (!g_IsConnected || g_SidebarOpen || g_SplitterDragging) return false;
+    int vw = GetViewerWidth();
+    if (clientPt.x < 0 || clientPt.x >= vw || clientPt.y < 0 || clientPt.y >= g_WinH) return false;
+    if (PtInRect(&g_TabRect, clientPt) || (g_EnableAiPanel && PtInRect(&g_AiToggleBtnRect, clientPt))) return false;
+    if (IsPointInAiChildWindow(hWnd, clientPt)) return false;
+
+    // Verify top-most HWND under cursor is actually this viewer window (never AI child or Qt popup/menu)
+    POINT screenPt = clientPt;
+    ClientToScreen(hWnd, &screenPt);
+    HWND hit = WindowFromPoint(screenPt);
+    if (hit != hWnd) return false;
+
+    uint32_t fw = g_DrawW ? g_DrawW : g_FrameW;
+    uint32_t fh = g_DrawH ? g_DrawH : g_FrameH;
+    RECT dest = ComputeRemoteImageRect(g_WinW, g_WinH, vw, fw, fh);
+    if (dest.right <= dest.left || dest.bottom <= dest.top) return false;
+    if (!PtInRect(&dest, clientPt)) return false;
+    if (outDestRect) *outDestRect = dest;
+    return true;
 }
 
 static bool FileExistsA(const std::string& path) {
@@ -647,6 +773,27 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowTextA(hWnd, t.c_str());
         return 0;
     }
+    case WM_APP_AI_FOCUSED: {
+        ClearViewerFocus(hWnd);
+        return 0;
+    }
+    case WM_KILLFOCUS: {
+        ClearViewerFocus(hWnd);
+        return 0;
+    }
+    case WM_ACTIVATE: {
+        if (LOWORD(wp) == WA_INACTIVE) {
+            ClearViewerFocus(hWnd);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED: {
+        if (reinterpret_cast<HWND>(lp) != hWnd) {
+            g_SplitterDragging = false;
+            ReleasePressedRemoteInputs();
+        }
+        return 0;
+    }
     case WM_APP_BACKEND_STATUS: {
         InvalidateRect(hWnd, NULL, FALSE);
         return 0;
@@ -755,12 +902,18 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         HBRUSH hb=CreateSolidBrush(CLR_BG); RECT wr={0,0,paintW,g_WinH}; FillRect(g_BackDC,&wr,hb); DeleteObject(hb);
         { std::unique_lock<std::mutex> lk(g_FrameMutex, std::defer_lock); if(lk.try_lock()){ if(!g_LatestFrame.empty()){ if(g_DrawingFrame.size() != g_LatestFrame.size()) g_DrawingFrame.resize(g_LatestFrame.size()); memcpy(g_DrawingFrame.data(), g_LatestFrame.data(), g_LatestFrame.size()); g_DrawW = g_FrameW; g_DrawH = g_FrameH; } } }
         if(!g_DrawingFrame.empty()){
-            float ha=(float)g_DrawW/g_DrawH, ca=(float)vw/g_WinH; if(ca>ha){ g_DestH=g_WinH; g_DestW=(int)(g_WinH*ha); g_DestX=(vw-g_DestW)/2; g_DestY=0; } else { g_DestW=vw; g_DestH=(int)(vw/ha); g_DestX=0; g_DestY=(g_WinH-g_DestH)/2; }
-            SetStretchBltMode(g_BackDC, HALFTONE); SetBrushOrgEx(g_BackDC, 0, 0, NULL); 
-            BITMAPINFO bmi = {0}; bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bmi.bmiHeader.biWidth = (int)g_DrawW; 
-            bmi.bmiHeader.biHeight = -(int)g_DrawH; bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
-            StretchDIBits(g_BackDC,g_DestX,g_DestY,g_DestW,g_DestH,0,0,g_DrawW,g_DrawH,g_DrawingFrame.data(),&bmi,DIB_RGB_COLORS,SRCCOPY); 
-        } else { SetTextColor(g_BackDC, CLR_SUBTEXT); SetBkMode(g_BackDC, TRANSPARENT); RECT tr={0,0,vw,g_WinH}; DrawTextA(g_BackDC, g_IsConnected ? "Synchronizing..." : "Connecting...", -1, &tr, DT_CENTER|DT_VCENTER|DT_SINGLELINE); }
+            RECT dest = ComputeRemoteImageRect(g_WinW, g_WinH, vw, g_DrawW, g_DrawH);
+            g_DestX = dest.left;
+            g_DestY = dest.top;
+            g_DestW = (std::max)(0L, dest.right - dest.left);
+            g_DestH = (std::max)(0L, dest.bottom - dest.top);
+            if (g_DestW > 0 && g_DestH > 0) {
+                SetStretchBltMode(g_BackDC, HALFTONE); SetBrushOrgEx(g_BackDC, 0, 0, NULL);
+                BITMAPINFO bmi = {0}; bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bmi.bmiHeader.biWidth = (int)g_DrawW;
+                bmi.bmiHeader.biHeight = -(int)g_DrawH; bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+                StretchDIBits(g_BackDC,g_DestX,g_DestY,g_DestW,g_DestH,0,0,g_DrawW,g_DrawH,g_DrawingFrame.data(),&bmi,DIB_RGB_COLORS,SRCCOPY);
+            }
+        } else { g_DestX = 0; g_DestY = 0; g_DestW = 0; g_DestH = 0; SetTextColor(g_BackDC, CLR_SUBTEXT); SetBkMode(g_BackDC, TRANSPARENT); RECT tr={0,0,vw,g_WinH}; DrawTextA(g_BackDC, g_IsConnected ? "Synchronizing..." : "Connecting...", -1, &tr, DT_CENTER|DT_VCENTER|DT_SINGLELINE); }
         if(g_SidebarX<vw){ RECT sr={g_SidebarX,0,vw,g_WinH}; DrawRoundedRect(g_BackDC,sr,0,CLR_CARD,CLR_BORDER,1); g_CloseBtnRect={g_SidebarX+20,80,vw-20,130}; DrawRoundedRect(g_BackDC,g_CloseBtnRect,8,CLR_ACCENT,CLR_BORDER,1); DrawTextA(g_BackDC,"Disconnect",-1,&g_CloseBtnRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE); g_FullscreenBtnRect={g_SidebarX+20,150,vw-20,200}; DrawRoundedRect(g_BackDC,g_FullscreenBtnRect,8,CLR_BG,CLR_BORDER,1); DrawTextA(g_BackDC,g_IsFullscreen?"Exit Fullscreen":"Fullscreen",-1,&g_FullscreenBtnRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE); RECT cr={g_SidebarX+20,220,vw-20,270}; DrawRoundedRect(g_BackDC,cr,8,g_ClipboardSyncEnabled?RGB(50,180,50):CLR_BG,CLR_BORDER,1); DrawTextA(g_BackDC,g_ClipboardSyncEnabled?"Sync Clipboard: ON":"Sync Clipboard: OFF",-1,&cr,DT_CENTER|DT_VCENTER|DT_SINGLELINE); }
         g_TabRect={g_SidebarX-30,g_WinH/2-40,g_SidebarX,g_WinH/2+40}; DrawRoundedRect(g_BackDC,g_TabRect,8,CLR_CARD,CLR_BORDER,1); SetTextColor(g_BackDC,CLR_SUBTEXT); DrawTextA(g_BackDC,g_SidebarOpen?">":"<",-1,&g_TabRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         if (g_EnableAiPanel) {
@@ -801,7 +954,9 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;
     case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
-        if (IsAiPanelFocused(hWnd)) return DefWindowProcA(hWnd, msg, wp, lp);
+        if (IsAiPanelFocused(hWnd) || !g_ViewerFocused || GetForegroundWindow() != hWnd) {
+            return DefWindowProcA(hWnd, msg, wp, lp);
+        }
         if(wp==VK_F11 && (msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN)){
             g_IsFullscreen=!g_IsFullscreen;
             if(g_IsFullscreen){
@@ -819,15 +974,42 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hWnd, NULL, TRUE);
             return 0;
         }
-        if(g_IsConnected && !g_SidebarOpen){ gupt::shared::KeyboardEvent ke={(uint16_t)wp, (msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN)}; PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::KeyboardEvent,ke)); } break; }
+        if(g_IsConnected && !g_SidebarOpen){
+            uint16_t vk = static_cast<uint16_t>(wp);
+            bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            if (isDown) {
+                if (std::find(g_PressedRemoteKeys.begin(), g_PressedRemoteKeys.end(), vk) == g_PressedRemoteKeys.end() &&
+                    g_PressedRemoteKeys.size() < 32) {
+                    g_PressedRemoteKeys.push_back(vk);
+                }
+            } else {
+                g_PressedRemoteKeys.erase(
+                    std::remove(g_PressedRemoteKeys.begin(), g_PressedRemoteKeys.end(), vk),
+                    g_PressedRemoteKeys.end()
+                );
+            }
+            gupt::shared::KeyboardEvent ke = {vk, isDown};
+            PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::KeyboardEvent, ke));
+        }
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
-        POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
         ScreenToClient(hWnd, &pt);
-        int vw = GetViewerWidth();
-        if (IsAiPanelFocused(hWnd) || pt.x < 0 || pt.x >= vw) break;
-        if(g_IsConnected && !g_SidebarOpen && g_DestW > 0 && g_DestH > 0){ gupt::shared::MouseEvent me={(float)(pt.x-g_DestX)/g_DestW, (float)(pt.y-g_DestY)/g_DestH, 255, false, (int16_t)GET_WHEEL_DELTA_WPARAM(wp)}; PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent,me)); } break; }
+        RECT dest{};
+        if (!g_ViewerFocused || IsAiPanelFocused(hWnd) || !IsViewerPointTarget(hWnd, pt, &dest)) {
+            return DefWindowProcA(hWnd, msg, wp, lp);
+        }
+        float dw = static_cast<float>(dest.right - dest.left);
+        float dh = static_cast<float>(dest.bottom - dest.top);
+        float nx = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.x - dest.left) / dw));
+        float ny = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.y - dest.top) / dh));
+        gupt::shared::MouseEvent me = {nx, ny, 255, false, static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wp))};
+        PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, me));
+        return 0;
+    }
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONUP: {
-        POINT pt={(short)LOWORD(lp),(short)HIWORD(lp)};
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
         int vw = GetViewerWidth();
         if (msg == WM_LBUTTONUP && g_SplitterDragging) {
             g_SplitterDragging = false;
@@ -836,6 +1018,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (g_EnableAiPanel && msg == WM_LBUTTONDOWN) {
             if (PtInRect(&g_AiToggleBtnRect, pt)) {
+                ClearViewerFocus(hWnd);
                 g_AiPanelVisible = !g_AiPanelVisible;
                 if (g_BackDC) { DeleteDC(g_BackDC); g_BackDC = NULL; }
                 if (g_BackBmp) { DeleteObject(g_BackBmp); g_BackBmp = NULL; }
@@ -844,19 +1027,81 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (g_AiPanelVisible && pt.x >= vw && pt.x < vw + kSplitterWidth) {
+                ClearViewerFocus(hWnd);
                 g_SplitterDragging = true;
                 SetCapture(hWnd);
                 return 0;
             }
         }
-        if (pt.x >= 0 && pt.x < vw && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)) {
-            FocusViewerWindow(hWnd);
+        if (IsPointInAiChildWindow(hWnd, pt)) {
+            ClearViewerFocus(hWnd);
+            return 0;
         }
-        if(PtInRect(&g_TabRect,pt)){ if(msg==WM_LBUTTONDOWN){g_SidebarOpen=!g_SidebarOpen;SetTimer(hWnd,1,10,0);} return 0; }
-        if(g_SidebarOpen){ if(msg==WM_LBUTTONDOWN){ if(PtInRect(&g_CloseBtnRect,pt))PostQuitMessage(0); if(PtInRect(&g_FullscreenBtnRect,pt))SendMessage(hWnd,WM_KEYDOWN,VK_F11,0); RECT cr={g_SidebarX+20, 220, vw-20, 270}; if(PtInRect(&cr,pt)) { g_ClipboardSyncEnabled = !g_ClipboardSyncEnabled; InvalidateRect(hWnd,0,FALSE); } } return 0; }
-        if(pt.x < vw && g_IsConnected && g_DestW > 0 && g_DestH > 0 && pt.x >= g_DestX && pt.x < g_DestX+g_DestW && pt.y >= g_DestY && pt.y < g_DestY+g_DestH){ gupt::shared::MouseEvent me={(float)(pt.x-g_DestX)/g_DestW, (float)(pt.y-g_DestY)/g_DestH, (uint8_t)((msg==WM_LBUTTONDOWN||msg==WM_LBUTTONUP)?0:1), (bool)(msg==WM_LBUTTONDOWN||msg==WM_RBUTTONDOWN), 0}; PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent,me)); } break; }
+        if (PtInRect(&g_TabRect, pt)) {
+            ClearViewerFocus(hWnd);
+            if (msg == WM_LBUTTONDOWN) {
+                g_SidebarOpen = !g_SidebarOpen;
+                SetTimer(hWnd, 1, 10, 0);
+            }
+            return 0;
+        }
+        if (g_SidebarOpen) {
+            ClearViewerFocus(hWnd);
+            if (msg == WM_LBUTTONDOWN) {
+                if (PtInRect(&g_CloseBtnRect, pt)) PostQuitMessage(0);
+                if (PtInRect(&g_FullscreenBtnRect, pt)) SendMessage(hWnd, WM_KEYDOWN, VK_F11, 0);
+                RECT cr = {g_SidebarX + 20, 220, vw - 20, 270};
+                if (PtInRect(&cr, pt)) {
+                    g_ClipboardSyncEnabled = !g_ClipboardSyncEnabled;
+                    InvalidateRect(hWnd, 0, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        const bool isLeft = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP);
+        const bool isDown = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN);
+
+        if (!isDown) {
+            const bool wasActive = isLeft ? g_RemoteLeftDown : g_RemoteRightDown;
+            if (!wasActive) return 0;
+            if (isLeft) g_RemoteLeftDown = false; else g_RemoteRightDown = false;
+            if (!g_RemoteLeftDown && !g_RemoteRightDown && !g_SplitterDragging && GetCapture() == hWnd) {
+                ReleaseCapture();
+            }
+            uint32_t fw = g_DrawW ? g_DrawW : g_FrameW;
+            uint32_t fh = g_DrawH ? g_DrawH : g_FrameH;
+            RECT dest = ComputeRemoteImageRect(g_WinW, g_WinH, vw, fw, fh);
+            if (g_IsConnected && dest.right > dest.left && dest.bottom > dest.top) {
+                float dw = static_cast<float>(dest.right - dest.left);
+                float dh = static_cast<float>(dest.bottom - dest.top);
+                float nx = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.x - dest.left) / dw));
+                float ny = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.y - dest.top) / dh));
+                gupt::shared::MouseEvent me = {nx, ny, static_cast<uint8_t>(isLeft ? 0 : 1), false, 0};
+                PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, me));
+            }
+            return 0;
+        }
+
+        RECT dest{};
+        if (!IsViewerPointTarget(hWnd, pt, &dest)) {
+            ClearViewerFocus(hWnd);
+            return 0;
+        }
+
+        FocusViewerWindow(hWnd);
+        if (isLeft) g_RemoteLeftDown = true; else g_RemoteRightDown = true;
+        SetCapture(hWnd);
+        float dw = static_cast<float>(dest.right - dest.left);
+        float dh = static_cast<float>(dest.bottom - dest.top);
+        float nx = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.x - dest.left) / dw));
+        float ny = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.y - dest.top) / dh));
+        gupt::shared::MouseEvent me = {nx, ny, static_cast<uint8_t>(isLeft ? 0 : 1), true, 0};
+        PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, me));
+        return 0;
+    }
     case WM_MOUSEMOVE: {
-        int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
+        int x = static_cast<short>(LOWORD(lp)), y = static_cast<short>(HIWORD(lp));
         if (g_SplitterDragging) {
             int maxPanelW = (std::max)(kMinAiPanelWidth, g_WinW - kMinViewerWidth - kSplitterWidth);
             int proposed = g_WinW - x - (kSplitterWidth / 2);
@@ -868,8 +1113,34 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         static uint64_t lastMove = 0; uint64_t now = GetTickCount64(); if(now - lastMove < 4) break; lastMove = now;
+        POINT pt{x, y};
         int vw = GetViewerWidth();
-        if(x < vw && g_IsConnected && !g_SidebarOpen && g_DestW > 0 && g_DestH > 0 && x>=g_DestX && x<g_DestX+g_DestW && y>=g_DestY && y<g_DestY+g_DestH){ gupt::shared::MouseEvent me={(float)(x-g_DestX)/g_DestW, (float)(y-g_DestY)/g_DestH, 255, (bool)(wp&MK_LBUTTON), 0}; PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent,me)); } break; }
+        if (IsPointInAiChildWindow(hWnd, pt)) break;
+        if (g_RemoteLeftDown || g_RemoteRightDown) {
+            // While dragging inside viewer, clamp move within rendered remote image if pointer stays on viewer side
+            uint32_t fw = g_DrawW ? g_DrawW : g_FrameW;
+            uint32_t fh = g_DrawH ? g_DrawH : g_FrameH;
+            RECT dest = ComputeRemoteImageRect(g_WinW, g_WinH, vw, fw, fh);
+            if (g_IsConnected && !g_SidebarOpen && x >= 0 && x < vw && dest.right > dest.left && dest.bottom > dest.top) {
+                float dw = static_cast<float>(dest.right - dest.left);
+                float dh = static_cast<float>(dest.bottom - dest.top);
+                float nx = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(x - dest.left) / dw));
+                float ny = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(y - dest.top) / dh));
+                gupt::shared::MouseEvent me = {nx, ny, 255, g_RemoteLeftDown, 0};
+                PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, me));
+            }
+            break;
+        }
+        RECT dest{};
+        if (!g_ViewerFocused || IsAiPanelFocused(hWnd) || !IsViewerPointTarget(hWnd, pt, &dest)) break;
+        float dw = static_cast<float>(dest.right - dest.left);
+        float dh = static_cast<float>(dest.bottom - dest.top);
+        float nx = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.x - dest.left) / dw));
+        float ny = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(pt.y - dest.top) / dh));
+        gupt::shared::MouseEvent me = {nx, ny, 255, false, 0};
+        PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, me));
+        break;
+    }
     case WM_CLIPBOARDUPDATE: { if(g_IsConnected && OpenClipboard(hWnd)){ HANDLE h=GetClipboardData(CF_UNICODETEXT); if(h){ wchar_t* w=(wchar_t*)GlobalLock(h); if(w){ int n=WideCharToMultiByte(CP_UTF8,0,w,-1,0,0,0,0); if(n>1){ std::string s(n-1,'\0'); WideCharToMultiByte(CP_UTF8,0,w,-1,&s[0],n,0,0); if(g_ClipboardSyncEnabled && s!=g_clientLastFromHost && s!=g_clientLastSent){ g_clientLastSent=s; PushEv(gupt::shared::SerializeClipboardText(s)); } } GlobalUnlock(h); } } CloseClipboard(); } break; }
     case WM_SIZE: { g_WinW=LOWORD(lp); g_WinH=HIWORD(lp); if(g_BackDC){ DeleteDC(g_BackDC); g_BackDC=NULL; } if(g_BackBmp){ DeleteObject(g_BackBmp); g_BackBmp=NULL; } LayoutAiPanel(hWnd); InvalidateRect(hWnd, NULL, TRUE); break; }
     case WM_DPICHANGED: {
@@ -891,7 +1162,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT CALLBACK KbdHookProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && g_IsFullscreen && g_IsConnected && !IsAiPanelFocused(g_ClientMainHwnd)) {
+    if (code == HC_ACTION && g_IsFullscreen && g_IsConnected && g_ViewerFocused && !IsAiPanelFocused(g_ClientMainHwnd)) {
         KBDLLHOOKSTRUCT* hs = (KBDLLHOOKSTRUCT*)lp;
         bool sysKey = (hs->vkCode == VK_TAB && (hs->flags & LLKHF_ALTDOWN)) || (hs->vkCode == VK_LWIN) || (hs->vkCode == VK_RWIN) || (hs->vkCode == VK_ESCAPE && (GetKeyState(VK_CONTROL)&0x8000));
         if(sysKey || (GetKeyState(VK_LWIN)&0x8000) || (GetKeyState(VK_RWIN)&0x8000)) {
