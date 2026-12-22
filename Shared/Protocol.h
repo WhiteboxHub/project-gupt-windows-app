@@ -15,7 +15,8 @@ enum class MessageType : uint8_t {
     Heartbeat = 6,
     Disconnect = 7,
     ClipboardText = 8,  // UTF-8 clipboard text sync
-    ClipboardImage = 9  // Binary clipboard Image (BMP/DIB) sync
+    ClipboardImage = 9, // Binary clipboard Image (BMP/DIB) sync
+    RecordingState = 10 // Client -> Host: the client is (not) recording the session
 };
 
 #pragma pack(push, 1) // Ensure no padding for raw struct serialization
@@ -60,6 +61,11 @@ struct MouseEvent {
 struct KeyboardEvent {
     uint16_t virtualKey;
     bool isDown;
+};
+
+// Notice only: lets the host show a "being recorded" banner. Re-sent periodically while recording.
+struct RecordingNotice {
+    bool recording;
 };
 
 #pragma pack(pop)
