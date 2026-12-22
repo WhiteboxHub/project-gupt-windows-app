@@ -129,7 +129,7 @@ jobs:
           # Other changes, including non-conventional messages, default to patch.
           $messages = (git log "$latest..${env:SOURCE_SHA}" --format=%B) -join "`n"
           $v = [version]($latest.Substring(1))
-          if ($messages -match '(?im)^\s*(?:[a-z]+(?:\([^\r\n)]*\))?!:|^\s*BREAKING[ -]CHANGE\s*:') {
+          if ($messages -match '(?im)^\s*[a-z]+(?:\([^\r\n)]*\))?!:|^\s*BREAKING[ -]CHANGE\s*:') {
             $next = "v$($v.Major + 1).0.0"
           } elseif ($messages -match '(?im)^\s*feat(?:\([^\r\n)]*\))?:') {
             $next = "v$($v.Major).$($v.Minor + 1).0"
