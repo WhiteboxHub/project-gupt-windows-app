@@ -1,0 +1,52 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main, dev, mahi_dev_gupt]
+  pull_request:
+    branches: [main, dev, mahi_dev_gupt]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Windows application and native test targets
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Windows repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Common contracts
+        uses: actions/checkout@v4
+        with:
+          repository: WhiteboxHub/project-gupt-common
+          ref: mahi_dev_gupt
+          path: project-gupt-common
+
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64 -DGUPT_COMMON_DIR="${{ github.workspace }}/project-gupt-common" -DGUPT_COMMON_BUILD_TESTS=ON
+
+      - name: Build application and native test targets
+        run: cmake --build build --config Release --target Gupt GuptRelayTests GuptStage4Tests GuptBridgeHarness GuptPhase3Tests --parallel
+
+      - name: Run registered tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: gupt-windows-x64
+          path: build/Release/Gupt.exe
+          if-no-files-found: error
+          retention-days: 14

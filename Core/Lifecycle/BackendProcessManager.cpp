@@ -324,7 +324,7 @@ bool BackendProcessManager::ProbeHealthLoopback(uint16_t port, uint32_t timeoutM
     HINTERNET hRequest = WinHttpOpenRequest(
         hConnect,
         L"GET",
-        L"/health",
+        kHealthPath,
         NULL,
         WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -381,7 +381,7 @@ bool BackendProcessManager::SendAuthorizedShutdownLoopback(
     HINTERNET hRequest = WinHttpOpenRequest(
         hConnect,
         L"POST",
-        L"/api/system/shutdown",
+        kShutdownPath,
         NULL,
         WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -393,7 +393,7 @@ bool BackendProcessManager::SendAuthorizedShutdownLoopback(
         return false;
     }
 
-    std::wstring header = L"X-Gupt-Shutdown-Token: " + Utf8ToWide(token);
+    std::wstring header = std::wstring(kShutdownHeader) + Utf8ToWide(token);
     BOOL ok = WinHttpSendRequest(
         hRequest,
         header.c_str(),

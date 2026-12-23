@@ -5,7 +5,10 @@
 #include <ws2tcpip.h>
 #include <vector>
 #include <functional>
+#include <atomic>
+#include <mutex>
 #include "../../Shared/Protocol.h"
+#include <gupt/network/MessageStream.h>
 
 // Tell linker to pull in Winsock
 #pragma comment(lib, "ws2_32.lib")
@@ -14,7 +17,7 @@ namespace gupt {
 namespace core {
 namespace network {
 
-using MessageCallback = std::function<void(shared::MessageType, const std::vector<uint8_t>&)>;
+using MessageCallback = shared::MessageCallback;
 
 class TcpServer {
 public:
@@ -29,13 +32,14 @@ public:
 
 private:
     void AcceptThread();
-    void ReceiveThread();
+    void ReceiveThread(SOCKET socket);
 
     uint16_t m_Port;
-    SOCKET m_ListenSocket = INVALID_SOCKET;
-    SOCKET m_ClientSocket = INVALID_SOCKET;
+    std::atomic<SOCKET> m_ListenSocket{INVALID_SOCKET};
+    std::atomic<SOCKET> m_ClientSocket{INVALID_SOCKET};
+    std::mutex m_SendMutex;
     MessageCallback m_Callback;
-    bool m_IsRunning = false;
+    std::atomic<bool> m_IsRunning{false};
 };
 
 class TcpClient {
@@ -50,11 +54,12 @@ public:
     bool IsConnected() const { return m_IsConnected && m_Socket != INVALID_SOCKET; }
 
 private:
-    void ReceiveThread();
+    void ReceiveThread(SOCKET socket);
 
-    SOCKET m_Socket = INVALID_SOCKET;
+    std::atomic<SOCKET> m_Socket{INVALID_SOCKET};
+    std::mutex m_SendMutex;
     MessageCallback m_Callback;
-    bool m_IsConnected = false;
+    std::atomic<bool> m_IsConnected{false};
 };
 
 } // namespace network

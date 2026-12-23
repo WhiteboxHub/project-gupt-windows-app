@@ -56,3 +56,6 @@ build_log.txt
 gupt_errors.txt
 build_error_utf8*.txt
 *.log
+
+# MSVC build directory
+build_msvc/

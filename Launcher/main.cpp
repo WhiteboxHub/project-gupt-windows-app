@@ -18,8 +18,10 @@
 #include <condition_variable>
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include "Shared/Protocol.h"
 #include "Core/Network/TcpNetwork.h"
+#include "Core/Network/WinHttpRelay.h"
 #include "Core/Input/InputInjector.h"
 #include "Core/Capture/ScreenCapturer.h"
 #include "Core/Capture/ScreenshotService.h"
@@ -40,8 +42,10 @@ static std::string g_CurrentSessionId = "";
 static std::string g_HostIp = "";
 static bool g_LaunchAsHost = false;
 static int g_Launched = 0;
-static bool g_ForceFullScan = true;
-static bool g_IsConnected = false, g_UsingRelay = false, g_SidebarOpen = false, g_IsFullscreen = false, g_SessionActive = false, g_ClipboardSyncEnabled = true;
+static std::atomic<bool> g_ForceFullScan{true}, g_SessionActive{false};
+static std::mutex g_HostConsent;
+static int g_HostLink = 0; // 0 = none, 1 = LAN, 2 = relay
+static bool g_IsConnected = false, g_UsingRelay = false, g_SidebarOpen = false, g_IsFullscreen = false, g_ClipboardSyncEnabled = true;
 
 static std::mutex g_FrameMutex, g_hostClipMtx, g_EvMtx, g_SendMtx, g_EncMtx;
 static std::vector<uint8_t> g_PendingFrame, g_RawQueue;
@@ -68,77 +72,14 @@ static void PowerKeepAwakeLoop() {
     }
 }
 
-class WsRelay {
-public:
-    HINTERNET hSession=NULL, hConnect=NULL, hRequest=NULL, hWS=NULL;
-    std::atomic<bool> connected{false};
-    std::mutex mtx;
-    bool Open(std::string host, int port, std::string path, bool secure) {
-        Close();
-        hSession = WinHttpOpen(L"Gupt/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if(!hSession) return false;
-        WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 15000);
-        std::wstring wHost(host.begin(), host.end());
-        hConnect = WinHttpConnect(hSession, wHost.c_str(), port, 0);
-        if(!hConnect) { Close(); return false; }
-        DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
-        std::wstring wPath(path.begin(), path.end());
-        hRequest = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-        if(!hRequest) { Close(); return false; }
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
-        if (WinHttpSendRequest(hRequest, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(hRequest, NULL)) {
-            hWS = WinHttpWebSocketCompleteUpgrade(hRequest, NULL);
-            WinHttpCloseHandle(hRequest); hRequest = NULL;
-            if(hWS) { connected.store(true); return true; }
-        }
-        Close();
-        return false;
-    }
-    void Close() {
-        connected.store(false);
-        HINTERNET ws = NULL, req = NULL, conn = NULL, sess = NULL;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            ws = hWS; hWS = NULL;
-            req = hRequest; hRequest = NULL;
-            conn = hConnect; hConnect = NULL;
-            sess = hSession; hSession = NULL;
-        }
-        if(req) WinHttpCloseHandle(req);
-        if(ws) { WinHttpWebSocketClose(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0); WinHttpCloseHandle(ws); }
-        if(conn) WinHttpCloseHandle(conn);
-        if(sess) WinHttpCloseHandle(sess);
-    }
-    bool Send(const void* data, uint32_t len) { 
-        if(!connected.load()) return false;
-        std::lock_guard<std::mutex> lk(mtx);
-        if(!hWS || !connected.load()) return false;
-        DWORD r = WinHttpWebSocketSend(hWS, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, (void*)data, len);
-        if(r != 0) connected.store(false);
-        return r == 0;
-    }
-    std::vector<uint8_t> Recv() {
-        HINTERNET ws = NULL;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            if(!connected.load() || !hWS) return {};
-            ws = hWS;
-        }
-        std::vector<uint8_t> buf, frag(64*1024);
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE type; DWORD read = 0;
-        do { 
-            DWORD r = WinHttpWebSocketReceive(ws, frag.data(), (DWORD)frag.size(), &read, &type);
-            if(r != 0) { connected.store(false); return {}; }
-            buf.insert(buf.end(), frag.begin(), frag.begin()+read);
-            if(buf.size() > 32 * 1024 * 1024) { connected.store(false); return {}; }
-        } while(type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE);
-        return buf;
-    }
-};
+using gupt::core::network::WsRelay;
+using gupt::core::network::IsHex;
+using gupt::core::network::JsonString;
 static gupt::core::network::TcpClient g_Client;
 static WsRelay g_Relay;
 
 static void PushOutbound(std::vector<uint8_t> f, bool isUrgent) {
+    if (!g_SessionActive) return;
     {
         std::lock_guard<std::mutex> lk(g_SendMtx);
         if(isUrgent || f.size() < 400) g_SendQueue.push_back(std::move(f));
@@ -149,6 +90,7 @@ static void PushOutbound(std::vector<uint8_t> f, bool isUrgent) {
 
 static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
     int frameCounter = 0;
+    uint32_t sequence = 0;
     while(true) {
         std::vector<uint8_t> raw; uint32_t w, h;
         uint32_t minX = 0, minY = 0, tw = 0, th = 0;
@@ -162,7 +104,7 @@ static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
         }
         if(!raw.empty()) {
             frameCounter++;
-            if(!hasDirty || frameCounter > 240) {
+            if(g_ForceFullScan.exchange(false) || !hasDirty || frameCounter > 240) {
                 minX = 0; minY = 0; tw = w; th = h; frameCounter = 0;
             }
 
@@ -182,7 +124,7 @@ static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
                     int quality = videoLike ? 72 : 88;
                     bool force444 = !videoLike;
                     if(capturer->CaptureRegionJpeg(raw, w, h, minX, minY, tw, th, jpg, quality, force444)){
-                        PushOutbound(gupt::shared::SerializeFrame({0, w, h, tw, th, minX, minY, 32, (tw < w || th < h), 0}, jpg), false);
+                        PushOutbound(gupt::shared::SerializeFrame({++sequence, w, h, tw, th, minX, minY, 32, (tw < w || th < h), GetTickCount64()}, jpg), false);
                     }
                 }
             }
@@ -200,14 +142,13 @@ static void HostDeliveryLoop(gupt::core::network::TcpServer* srv) {
             cmds = std::move(g_SendQueue); g_SendQueue.clear();
             frame = std::move(g_PendingFrame); g_PendingFrame.clear();
         }
-        for(auto& c : cmds) {
-            if(srv->IsClientConnected()) srv->SendRaw(c);
-            else if(g_Relay.connected) g_Relay.Send(c.data(), (uint32_t)c.size());
-        }
-        if(!frame.empty()) {
-            if(srv->IsClientConnected()) srv->SendRaw(frame);
-            else if(g_Relay.connected) g_Relay.Send(frame.data(), (uint32_t)frame.size());
-        }
+        std::lock_guard<std::mutex> consent(g_HostConsent);
+        auto send = [&](const std::vector<uint8_t>& bytes) {
+            if (g_HostLink == 1 && srv->IsClientConnected()) srv->SendRaw(bytes);
+            else if (g_HostLink == 2 && g_Relay.connected) g_Relay.Send(bytes.data(), static_cast<uint32_t>(bytes.size()));
+        };
+        for (auto& c : cmds) send(c);
+        if (!frame.empty()) send(frame);
     }
 }
 
@@ -535,21 +476,14 @@ static HANDLE LaunchEmbeddedAiPanel(HWND hParentWnd) {
 }
 
 static void PushEv(std::vector<uint8_t> m) {
-    { 
+    {
         std::lock_guard<std::mutex> lk(g_EvMtx);
-        if (m.size() == 1 && m[0] == 0xFF) {
-            // Deduplicate pending frame ACKs so relay ACKs never flood or starve input events
-            for (const auto& existing : g_EvQueue) {
-                if (existing.size() == 1 && existing[0] == 0xFF) return;
-            }
-            g_EvQueue.insert(g_EvQueue.begin(), std::move(m));
-        } else if (m.size() > 1 && m[0] == (uint8_t)gupt::shared::MessageType::MouseEvent) {
-            bool replaced = false;
-            for (auto& old : g_EvQueue) if (old.size() > 1 && old[0] == (uint8_t)gupt::shared::MessageType::MouseEvent) { old = std::move(m); replaced = true; break; }
-            if (!replaced && g_EvQueue.size() < 64) g_EvQueue.push_back(std::move(m));
-        } else if (g_EvQueue.size() < 64) {
-            g_EvQueue.push_back(std::move(m));
+        if (!g_IsConnected) return;
+        if (!m.empty() && m[0] == static_cast<uint8_t>(shared::MessageType::FrameAck)) {
+            for (auto& old : g_EvQueue)
+                if (!old.empty() && old[0] == m[0]) { old = std::move(m); return; }
         }
+        if (g_EvQueue.size() < 64) g_EvQueue.push_back(std::move(m));
     }
     g_EvCv.notify_one();
 }
@@ -608,14 +542,14 @@ std::string GetClipboardText() {
     HANDLE h = GetClipboardData(CF_UNICODETEXT); if (h) {
         wchar_t* w = (wchar_t*)GlobalLock(h); if (w) {
             int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, 0, 0, 0, 0);
-            if (n > 1) { res.resize(n - 1); WideCharToMultiByte(CP_UTF8, 0, w, -1, &res[0], n, 0, 0); }
+            if (n > 1) { res.resize(n); WideCharToMultiByte(CP_UTF8, 0, w, -1, &res[0], n, 0, 0); res.pop_back(); }
             GlobalUnlock(h); } }
     CloseClipboard(); return res;
 }
 
 static std::vector<uint8_t> MakeConnectRequest() {
     gupt::shared::ConnectRequest req = {};
-    strncpy(req.sessionId, g_CurrentSessionId.empty() ? "GUPT_SESSION" : g_CurrentSessionId.c_str(), sizeof(req.sessionId) - 1);
+    strncpy(req.sessionId, g_HostIp.empty() ? "GUPT_SESSION" : g_HostIp.c_str(), sizeof(req.sessionId) - 1);
     strncpy(req.authenticationToken, "GUPT_LOCAL_TOKEN", sizeof(req.authenticationToken) - 1);
     return gupt::shared::SerializeMessage(gupt::shared::MessageType::ConnectRequest, req);
 }
@@ -625,77 +559,96 @@ static void RunHostMode() {
 
     core::input::InputInjector injector;
     std::string json = HttpGet("/register");
-    size_t pos = json.find("sessionId\":\"");
-    if(pos != std::string::npos){
-        g_CurrentSessionId = json.substr(pos + 12);
-        size_t end = g_CurrentSessionId.find("\"");
-        if(end != std::string::npos) g_CurrentSessionId = g_CurrentSessionId.substr(0, end);
-    } else g_CurrentSessionId = "ERROR";
-
-    std::string rPath = "/relay?role=host&session=" + g_CurrentSessionId;
-    g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort==443);
-
+    g_CurrentSessionId = JsonString(json, "sessionId");
+    std::string hostSecret = JsonString(json, "hostSecret");
+    const bool registered = IsHex(g_CurrentSessionId, 8) && IsHex(hostSecret, 64);
+    if (!registered) g_CurrentSessionId = "Unavailable (LAN only)";
+    injector.Initialize();
+    auto clearConsent = [](int link) {
+        std::lock_guard<std::mutex> lock(g_HostConsent);
+        if (g_HostLink == link) {
+            g_HostLink = 0; g_SessionActive = false;
+            std::lock_guard<std::mutex> queue(g_SendMtx);
+            g_SendQueue.clear(); g_PendingFrame.clear();
+        }
+    };
+    auto handle = [&](int link, shared::MessageType t, const std::vector<uint8_t>& p, auto send) {
+        if(t == shared::MessageType::Disconnect) { clearConsent(link); return; }
+        std::lock_guard<std::mutex> lock(g_HostConsent);
+        if(t == shared::MessageType::ConnectRequest) {
+            if (p.size() != sizeof(shared::ConnectRequest)) return;
+            const bool accepted = g_HostLink == 0 &&
+                MessageBoxA(NULL, link == 1 ? "Remote client is requesting access on LAN. Allow?" :
+                    "Remote client is requesting access via Internet. Allow?", "Gupt Security",
+                    MB_YESNO|MB_ICONQUESTION|MB_SETFOREGROUND) == IDYES;
+            shared::ConnectResponse res = {accepted, "OK"};
+            if (send(shared::SerializeMessage(shared::MessageType::ConnectResponse, res)) && accepted) {
+                std::lock_guard<std::mutex> queue(g_SendMtx);
+                g_SendQueue.clear(); g_PendingFrame.clear();
+                g_ForceFullScan = true; g_HostLink = link; g_SessionActive = true;
+            }
+            return;
+        }
+        if (g_HostLink != link) return;
+        if (t == shared::MessageType::MouseEvent && p.size() == sizeof(shared::MouseEvent) && p[9] <= 1) {
+            shared::MouseEvent event{}; memcpy(&event, p.data(), sizeof(event));
+            if (std::isfinite(event.normalizedX) && std::isfinite(event.normalizedY) &&
+                event.normalizedX >= 0 && event.normalizedX <= 1 && event.normalizedY >= 0 && event.normalizedY <= 1 && (event.buttonId <= 2 || event.buttonId == 255))
+                injector.IngestMouseEvent(event);
+        } else if (t == shared::MessageType::KeyboardEvent && p.size() == sizeof(shared::KeyboardEvent) && p[2] <= 1) {
+            shared::KeyboardEvent event{}; memcpy(&event, p.data(), sizeof(event)); injector.IngestKeyboardEvent(event);
+        } else if (t == shared::MessageType::RefreshRequest) {
+            g_ForceFullScan = true;
+        } else if(g_ClipboardSyncEnabled && t == shared::MessageType::ClipboardText && p.size() <= 1024*1024) {
+            std::string value(p.begin(), p.end());
+            { std::lock_guard<std::mutex> clip(g_hostClipMtx); g_lastFromClient = value; }
+            int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.c_str(), -1, nullptr, 0);
+            if (n > 0) {
+                HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, n*sizeof(wchar_t));
+                if (mem) {
+                    auto out = static_cast<wchar_t*>(GlobalLock(mem));
+                    if (out) { MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.c_str(), -1, out, n); GlobalUnlock(mem);
+                        if (OpenClipboard(NULL)) { EmptyClipboard(); if (SetClipboardData(CF_UNICODETEXT, mem)) mem = NULL; CloseClipboard(); }
+                    }
+                    if (mem) GlobalFree(mem);
+                }
+            }
+        }
+    };
     WNDCLASSEXA hwc={sizeof(WNDCLASSEXA)}; hwc.lpfnWndProc=[](HWND hw,UINT m,WPARAM w,LPARAM l)->LRESULT{
-        if(m==WM_CLIPBOARDUPDATE){ std::string c=GetClipboardText(); if(!c.empty() && c!=g_lastFromClient){ {std::lock_guard<std::mutex> lk(g_hostClipMtx); if(c==g_lastFromClient)return 0;} auto s=shared::SerializeClipboardText(c); if(g_Relay.connected)g_Relay.Send(s.data(),s.size()); } }
+        if(m==WM_CLIPBOARDUPDATE){ std::string c=GetClipboardText(); if(!c.empty() && c!=g_lastFromClient){ {std::lock_guard<std::mutex> lk(g_hostClipMtx); if(c==g_lastFromClient)return 0;} auto s=shared::SerializeClipboardText(c); PushOutbound(std::move(s),true); } }
         return DefWindowProcA(hw,m,w,l);
     }; hwc.lpszClassName="GuptH"; hwc.hInstance=GetModuleHandle(NULL); RegisterClassExA(&hwc);
     HWND hHidden=CreateWindowExA(0,"GuptH",0,0,0,0,0,0,HWND_MESSAGE,0,0,0);
     AddClipboardFormatListener(hHidden);
 
-    std::thread([rPath, &injector]() {
+    if (registered) std::thread([hostSecret, &handle, &clearConsent]() {
         while (true) {
-            if(!g_Relay.connected) {
-                g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort==443);
-                if(!g_Relay.connected) { Sleep(1000); continue; }
-            }
-            auto d = g_Relay.Recv(); if(d.empty()){ continue; }
-            auto msgs = shared::DeserializeMessages(d);
-            for(auto& msg : msgs) {
-                auto t = msg.first; auto& p = msg.second;
-                if(t == shared::MessageType::ConnectRequest) {
-                    if(g_SessionActive) {
-                        shared::ConnectResponse res={true, "OK"}; auto f = shared::SerializeMessage(shared::MessageType::ConnectResponse, res);
-                        g_Relay.Send(f.data(), f.size());
-                    } else if(MessageBoxA(NULL, "Remote client is requesting access via Internet. Allow?", "Gupt Security", MB_YESNO|MB_ICONQUESTION|MB_SETFOREGROUND)==IDYES) {
-                        shared::ConnectResponse res={true, "OK"}; auto f = shared::SerializeMessage(shared::MessageType::ConnectResponse, res);
-                        g_Relay.Send(f.data(), f.size()); g_SessionActive = true; g_UsingRelay = true; 
-                    } else { shared::ConnectResponse res={false, "Denied"}; auto f = shared::SerializeMessage(shared::MessageType::ConnectResponse, res); g_Relay.Send(f.data(), f.size()); }
-                }
-                else if(t == shared::MessageType::MouseEvent) { injector.IngestMouseEvent(*reinterpret_cast<const shared::MouseEvent*>(p.data())); }
-                else if(t == shared::MessageType::KeyboardEvent) { injector.IngestKeyboardEvent(*reinterpret_cast<const shared::KeyboardEvent*>(p.data())); }
-                else if(g_ClipboardSyncEnabled && t == shared::MessageType::ClipboardText){ 
-                    std::string s((char*)p.data(),p.size()); {std::lock_guard<std::mutex> lk(g_hostClipMtx); g_lastFromClient=s;} 
-                    int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); 
-                    if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } 
+            if (!g_Relay.connected) {
+                clearConsent(2);
+                if (!g_Relay.Open(g_SignalingHost, g_SignalingPort, "host", g_CurrentSessionId, hostSecret, g_SignalingPort==443)) {
+                    Sleep(1500); continue;
                 }
             }
+            auto data = g_Relay.Recv();
+            if (data.empty()) continue;
+            for (auto& msg : shared::DeserializeMessages(data))
+                handle(2, msg.first, msg.second, [](const std::vector<uint8_t>& bytes) {
+                    return g_Relay.Send(bytes.data(), static_cast<uint32_t>(bytes.size()));
+                });
         }
     }).detach();
 
     MessageBoxA(NULL, ("Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId).c_str(), "Gupt", MB_OK|MB_ICONINFORMATION);
-
-    core::network::TcpServer server(8080); 
-    injector.Initialize();
+    core::network::TcpServer server(8080);
     core::capture::ScreenCapturer capturer; capturer.Initialize();
-
     server.SetMessageCallback([&](shared::MessageType t, const std::vector<uint8_t>& p) {
-        if(t==shared::MessageType::ConnectRequest) {
-            if(g_SessionActive) {
-                shared::ConnectResponse res={true,"OK"}; server.SendRaw(shared::SerializeMessage(shared::MessageType::ConnectResponse,res));
-            } else if(MessageBoxA(NULL, "Remote client is requesting access on LAN. Allow?", "Gupt Security", MB_YESNO|MB_ICONQUESTION|MB_SETFOREGROUND)==IDYES) {
-                g_SessionActive=true; shared::ConnectResponse res={true,"OK"}; server.SendRaw(shared::SerializeMessage(shared::MessageType::ConnectResponse,res));
-            } else {
-                shared::ConnectResponse res={false,"Denied"}; server.SendRaw(shared::SerializeMessage(shared::MessageType::ConnectResponse,res));
-            }
-        }
-        else if(t==shared::MessageType::MouseEvent) { injector.IngestMouseEvent(*reinterpret_cast<const shared::MouseEvent*>(p.data())); }
-        else if(t==shared::MessageType::KeyboardEvent) { injector.IngestKeyboardEvent(*reinterpret_cast<const shared::KeyboardEvent*>(p.data())); }
-        else if(g_ClipboardSyncEnabled && t==shared::MessageType::ClipboardText){ std::string s((char*)p.data(),p.size()); {std::lock_guard<std::mutex> lk(g_hostClipMtx); g_lastFromClient=s;} int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } }
+        handle(1, t, p, [&](const std::vector<uint8_t>& bytes) { return server.SendRaw(bytes); });
     });
     
     std::thread(HostEncoderLoop, &capturer).detach();
     std::thread(HostDeliveryLoop, &server).detach();
-    std::thread([](){ while(true){ if(g_SessionActive) PushOutbound({0},true); Sleep(2000); } }).detach();
+    std::thread([](){ while(true){ if(g_SessionActive) PushOutbound(shared::SerializeRawMessage(shared::MessageType::Heartbeat, nullptr, 0),true); Sleep(2000); } }).detach();
 
     server.Start();
 
@@ -723,9 +676,12 @@ void ProcessFrame(const std::vector<uint8_t>& p, HWND hWnd) {
     if(!lk.try_lock()) return; 
 
     gupt::shared::FrameDataHeader* hdr = (gupt::shared::FrameDataHeader*)p.data();
+    if (!hdr->totalWidth || !hdr->totalHeight || hdr->totalWidth > 8192 || hdr->totalHeight > 8192 ||
+        static_cast<uint64_t>(hdr->totalWidth)*hdr->totalHeight > 32u*1024u*1024u) return;
     IStream* stream = SHCreateMemStream(p.data()+sizeof(gupt::shared::FrameDataHeader), (UINT)(p.size()-sizeof(gupt::shared::FrameDataHeader)));
     if(stream) {
         if(!g_WICFactory) CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_WICFactory));
+        if (!g_WICFactory) { stream->Release(); return; }
         IWICBitmapDecoder* dec=NULL; g_WICFactory->CreateDecoderFromStream(stream, NULL, WICDecodeMetadataCacheOnDemand, &dec);
         if(dec){
             IWICBitmapFrameDecode* frm=NULL; dec->GetFrame(0, &frm);
@@ -739,7 +695,7 @@ void ProcessFrame(const std::vector<uint8_t>& p, HWND hWnd) {
                     HRESULT hr = conv->CopyPixels(0, tw*4, (UINT)pix.size(), pix.data());
                     if(SUCCEEDED(hr)) {
                         if(g_LatestFrame.empty() || g_FrameW != hdr->totalWidth || g_FrameH != hdr->totalHeight) { g_FrameW = hdr->totalWidth; g_FrameH = hdr->totalHeight; g_LatestFrame.assign(g_FrameW * g_FrameH * 4, 0); }
-                        if((hdr->targetX + tw <= g_FrameW) && (hdr->targetY + th <= g_FrameH)) { for(uint32_t row=0; row<th; ++row) { memcpy(&g_LatestFrame[((hdr->targetY + row)*g_FrameW + hdr->targetX)*4], &pix[row*tw*4], tw*4); } }
+                        if((tw <= g_FrameW && th <= g_FrameH && hdr->targetX <= g_FrameW-tw && hdr->targetY <= g_FrameH-th)) { for(uint32_t row=0; row<th; ++row) { memcpy(&g_LatestFrame[((hdr->targetY + row)*g_FrameW + hdr->targetX)*4], &pix[row*tw*4], tw*4); } }
                         g_FrameDirty.store(true);
                     }
                     conv->Release();
@@ -839,10 +795,10 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 CoInitializeEx(0, COINIT_MULTITHREADED);
                 PostWindowTitle(hWnd, "Gupt - Connecting...");
                 std::string session = g_HostIp;
-                std::string rp="/relay?role=client&session=" + session;
+                const bool relaySession = IsHex(session, 8);
                 uint16_t tcpPort = 8080;
-                std::string actualIp = DecodeIP(session);
-                if(actualIp.empty() && session.find('.') != std::string::npos){
+                std::string actualIp;
+                if(!relaySession && session.find('.') != std::string::npos){
                     size_t colon = session.find(':');
                     if(colon != std::string::npos){
                         actualIp = session.substr(0, colon);
@@ -851,11 +807,6 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     } else {
                         actualIp = session;
                     }
-                }
-                if(actualIp.empty() || actualIp.find('.') == std::string::npos){
-                    std::string j = HttpGet("/join?id=" + session);
-                    size_t pos = j.find("hostIp\":\"");
-                    if(pos != std::string::npos){ actualIp = j.substr(pos + 9); size_t end = actualIp.find("\""); if(end != std::string::npos) actualIp = actualIp.substr(0, end); }
                 }
                 while(IsWindow(hWnd)) {
                     if(!actualIp.empty() && g_Client.Connect(actualIp, tcpPort)){
@@ -870,21 +821,35 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                         continue;
                     }
 
-                    if(g_Relay.Open(g_SignalingHost, g_SignalingPort, rp, g_SignalingPort==443)){
+                    if(relaySession && g_Relay.Open(g_SignalingHost, g_SignalingPort, "client", session, "", g_SignalingPort==443)){
                         g_UsingRelay = true; 
                         auto req = MakeConnectRequest();
                         g_Relay.Send(req.data(), (uint32_t)req.size());
-                        bool verified = false; for(int i=0; i<100 && !verified && IsWindow(hWnd); ++i){ auto d = g_Relay.Recv(); if(d.empty()){ Sleep(100); continue; } auto msgs = gupt::shared::DeserializeMessages(d); for(auto& m : msgs) if(m.first == gupt::shared::MessageType::ConnectResponse) verified = true; }
+                        bool verified = false, denied = false;
+                        PostWindowTitle(hWnd, "Gupt - Waiting for host approval (Relay)");
+                        while(g_Relay.connected && !verified && !denied && IsWindow(hWnd)) {
+                            auto d = g_Relay.Recv();
+                            for (auto& m : gupt::shared::DeserializeMessages(d)) {
+                                if (m.first == shared::MessageType::ConnectResponse && m.second.size() == sizeof(shared::ConnectResponse)) {
+                                    verified = m.second[0] == 1; denied = !verified;
+                                }
+                            }
+                        }
+                        if (denied) { g_Relay.Close(); PostWindowTitle(hWnd, "Gupt - Connection denied"); break; }
                         if(verified){
                             g_IsConnected = true; PostWindowTitle(hWnd, "Gupt - Connected (Relay)");
-                            while(g_IsConnected && IsWindow(hWnd)){
-                                if(g_UsingRelay && !g_Relay.connected.load()){ g_Relay.Open(g_SignalingHost, g_SignalingPort, rp, g_SignalingPort==443); if(!g_Relay.connected.load()){ Sleep(2000); continue; } }
+                            PushEv(shared::SerializeRawMessage(shared::MessageType::RefreshRequest, nullptr, 0));
+                            while(g_IsConnected && g_Relay.connected && IsWindow(hWnd)){
                                 auto d = g_Relay.Recv(); if(d.empty()){ Sleep(5); continue; }
                                 auto msgs = gupt::shared::DeserializeMessages(d);
                                 int lastVid = -1; for(int i=(int)msgs.size()-1; i>=0; --i) if(msgs[i].first == gupt::shared::MessageType::FrameData) { lastVid = i; break; }
-                                for(int i=0; i<(int)msgs.size(); ++i){ if(i == lastVid) { ProcessFrame(msgs[i].second, hWnd); PushEv({0xFF}); } else if(msgs[i].first == gupt::shared::MessageType::ClipboardText){ auto& p = msgs[i].second; std::string s((char*)p.data(),p.size()); g_clientLastFromHost=s; int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } } }
+                                for(int i=0; i<(int)msgs.size(); ++i){ if(i == lastVid) { ProcessFrame(msgs[i].second, hWnd); if (msgs[i].second.size() >= sizeof(shared::FrameDataHeader)) { shared::FrameDataHeader header{}; memcpy(&header, msgs[i].second.data(), sizeof(header)); PushEv(shared::SerializeMessage(shared::MessageType::FrameAck, shared::FrameAck{header.frameNumber})); } } else if(msgs[i].first == gupt::shared::MessageType::ClipboardText){ auto& p = msgs[i].second; std::string s((char*)p.data(),p.size()); g_clientLastFromHost=s; int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } } }
                             }
                             g_IsConnected = false;
+                            { std::lock_guard<std::mutex> lock(g_EvMtx); g_EvQueue.clear(); }
+                            { std::lock_guard<std::mutex> lock(g_FrameMutex); g_LatestFrame.clear(); g_FrameW = g_FrameH = 0; }
+                            g_FrameDirty = true;
+                            g_Relay.Close();
                         } else { PostWindowTitle(hWnd, "Gupt - Handshake failed, retrying..."); g_Relay.Close(); Sleep(2000); }
                     } else { PostWindowTitle(hWnd, "Gupt - Connection failed, retrying..."); Sleep(2000); }
                 }
@@ -901,7 +866,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         if(!g_BackDC || !g_BackBmp){ g_BackDC=CreateCompatibleDC(hdc); g_BackBmp=CreateCompatibleBitmap(hdc,paintW,g_WinH); SelectObject(g_BackDC,g_BackBmp); }
         HBRUSH hb=CreateSolidBrush(CLR_BG); RECT wr={0,0,paintW,g_WinH}; FillRect(g_BackDC,&wr,hb); DeleteObject(hb);
         { std::unique_lock<std::mutex> lk(g_FrameMutex, std::defer_lock); if(lk.try_lock()){ if(!g_LatestFrame.empty()){ if(g_DrawingFrame.size() != g_LatestFrame.size()) g_DrawingFrame.resize(g_LatestFrame.size()); memcpy(g_DrawingFrame.data(), g_LatestFrame.data(), g_LatestFrame.size()); g_DrawW = g_FrameW; g_DrawH = g_FrameH; } } }
-        if(!g_DrawingFrame.empty()){
+        if(g_IsConnected && !g_DrawingFrame.empty()){
             RECT dest = ComputeRemoteImageRect(g_WinW, g_WinH, vw, g_DrawW, g_DrawH);
             g_DestX = dest.left;
             g_DestY = dest.top;
@@ -1141,7 +1106,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         PushEv(gupt::shared::SerializeMessage(gupt::shared::MessageType::MouseEvent, me));
         break;
     }
-    case WM_CLIPBOARDUPDATE: { if(g_IsConnected && OpenClipboard(hWnd)){ HANDLE h=GetClipboardData(CF_UNICODETEXT); if(h){ wchar_t* w=(wchar_t*)GlobalLock(h); if(w){ int n=WideCharToMultiByte(CP_UTF8,0,w,-1,0,0,0,0); if(n>1){ std::string s(n-1,'\0'); WideCharToMultiByte(CP_UTF8,0,w,-1,&s[0],n,0,0); if(g_ClipboardSyncEnabled && s!=g_clientLastFromHost && s!=g_clientLastSent){ g_clientLastSent=s; PushEv(gupt::shared::SerializeClipboardText(s)); } } GlobalUnlock(h); } } CloseClipboard(); } break; }
+    case WM_CLIPBOARDUPDATE: { if(g_IsConnected && OpenClipboard(hWnd)){ HANDLE h=GetClipboardData(CF_UNICODETEXT); if(h){ wchar_t* w=(wchar_t*)GlobalLock(h); if(w){ int n=WideCharToMultiByte(CP_UTF8,0,w,-1,0,0,0,0); if(n>1){ std::string s(n,'\0'); WideCharToMultiByte(CP_UTF8,0,w,-1,&s[0],n,0,0); s.pop_back(); if(g_ClipboardSyncEnabled && s!=g_clientLastFromHost && s!=g_clientLastSent){ g_clientLastSent=s; PushEv(gupt::shared::SerializeClipboardText(s)); } } GlobalUnlock(h); } } CloseClipboard(); } break; }
     case WM_SIZE: { g_WinW=LOWORD(lp); g_WinH=HIWORD(lp); if(g_BackDC){ DeleteDC(g_BackDC); g_BackDC=NULL; } if(g_BackBmp){ DeleteObject(g_BackBmp); g_BackBmp=NULL; } LayoutAiPanel(hWnd); InvalidateRect(hWnd, NULL, TRUE); break; }
     case WM_DPICHANGED: {
         UINT newDpi = HIWORD(wp);
@@ -1196,17 +1161,17 @@ static void RunClientMode(HINSTANCE hInst) {
     }
     AddClipboardFormatListener(hWnd); SetTimer(hWnd,4,33,0);
     g_Client.SetMessageCallback([hWnd](gupt::shared::MessageType t,const std::vector<uint8_t>& p){
-        if(t==gupt::shared::MessageType::ConnectResponse && p.size() >= sizeof(gupt::shared::ConnectResponse)){
+        if(t==gupt::shared::MessageType::ConnectResponse && p.size() == sizeof(gupt::shared::ConnectResponse) && p[0] <= 1){
             auto res = reinterpret_cast<const gupt::shared::ConnectResponse*>(p.data());
             g_IsConnected = res->accepted;
             PostWindowTitle(hWnd, res->accepted ? "Gupt - Connected (LAN)" : "Gupt - Connection denied");
         } else if(t==gupt::shared::MessageType::Disconnect) {
             g_IsConnected = false;
             PostWindowTitle(hWnd, "Gupt - Disconnected");
-        } else if(t==gupt::shared::MessageType::FrameData)ProcessFrame(p,hWnd); else if(t==gupt::shared::MessageType::ClipboardText){ std::string s((char*)p.data(),p.size()); g_clientLastFromHost=s; int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } } });
+        } else if(g_IsConnected && t==gupt::shared::MessageType::FrameData)ProcessFrame(p,hWnd); else if(g_IsConnected && t==gupt::shared::MessageType::ClipboardText && p.size() <= 1024*1024){ std::string s((char*)p.data(),p.size()); g_clientLastFromHost=s; int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } } });
     
     // Independent Sovereign Heartbeat Thread (use 5-byte MessageHeader on LAN TCP to preserve framing)
-    std::thread([](){ while(true){ if(g_IsConnected){ PushEv(g_UsingRelay ? std::vector<uint8_t>{0} : std::vector<uint8_t>(sizeof(gupt::shared::MessageHeader), 0)); } Sleep(2000); } }).detach();
+    std::thread([](){ while(true){ if(g_IsConnected){ PushEv(shared::SerializeRawMessage(shared::MessageType::Heartbeat, nullptr, 0)); } Sleep(2000); } }).detach();
 
     // Local Named Pipe bridge exposing user-authorized remote frame snapshots to AI Assistant
     gupt::core::capture::RemoteFrameView frameView{};
