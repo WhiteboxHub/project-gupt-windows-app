@@ -220,3 +220,31 @@ Recommended next steps:
 4. Run all Windows CMake test targets and cross-platform fixtures.
 5. Validate the local AI backend process contract against the current `project-gupt-ai` API.
 6. Produce and test a clean Release `Gupt.exe` package on supported Windows versions.
+
+
+## 11. Development update — 23 December 2026
+
+This section records the changes committed to the `mahi_dev_gupt` branch during the current integration work. It supplements the architecture and implementation notes above; it does not imply that every transport path has passed end-to-end validation.
+
+### Signaling endpoint configuration
+
+Commit: `389260a` — `fix: align desktop clients with deployable signaling config`
+
+- The unified Windows launcher now reads the optional `GUPT_SIGNALING_HOST` environment variable during startup. When it is present and fits in the configured buffer, it overrides the compiled-in signaling host.
+- It also reads `GUPT_SIGNALING_PORT`. The value is parsed as a decimal integer and accepted only when the entire value is numeric and the port is in the valid TCP/UDP port range (1–65535). Invalid or out-of-range values are ignored, preserving the existing default.
+- Added the standard C library include required for `strtol` parsing.
+- This lets development, CI and packaged environments select the Common signaling endpoint without rebuilding the Windows executable. Do not place credentials or host secrets in these environment variables; they configure the endpoint only.
+
+### Relationship to the other repositories
+
+- Windows continues to consume the C++ protocol contracts from the sibling `project-gupt-common` checkout.
+- The Common deployment workflow was updated to support the `mahi_dev_gupt` branch, and the Mac frontend now accepts the same configurable signaling URL. These changes align configuration, but do not by themselves prove Windows/Mac interoperability.
+- The Windows launcher currently expects the newer registration response containing both a session ID and host secret for relay-v2. The live signaling service must implement the matching contract. The currently deployed older service response is not sufficient for the new authenticated relay path; LAN mode remains a separate fallback.
+
+### Validation and remaining work
+
+- The change is limited to launcher startup configuration and does not replace the existing LAN/TCP implementation.
+- Validate the environment-variable behavior with unset, valid, malformed, and out-of-range values on Windows.
+- Run the Windows CMake build and relay harness against the exact Common branch intended for deployment.
+- Test the existing installed Windows client separately from a newly built branch executable. The Common service's legacy `/relay` compatibility must be addressed before switching production traffic to a server that only accepts `/relay-v2`.
+- Do not infer that STUN, UDP P2P, or ECDH/AES-GCM adapters are active in the normal launcher solely because their library or tests compile; runtime negotiation and security validation remain required.
