@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(GuptRemoteDesktop LANGUAGES CXX)
 
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -73,6 +75,28 @@ add_executable(GuptStage4Tests
 )
 target_include_directories(GuptStage4Tests PRIVATE ${CORE_INCLUDES})
 target_link_libraries(GuptStage4Tests PRIVATE gupt::common advapi32 bcrypt ole32 oleaut32 windowscodecs)
+if(MSVC)
+    target_compile_options(GuptStage4Tests PRIVATE /UNDEBUG)
+endif()
+if(BUILD_TESTING)
+    add_test(NAME gupt_windows_stage4_ipc_and_screenshot COMMAND GuptStage4Tests)
+    set_tests_properties(gupt_windows_stage4_ipc_and_screenshot PROPERTIES TIMEOUT 90)
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    find_program(GUPT_NODE_EXECUTABLE node)
+    if(Python3_Interpreter_FOUND AND GUPT_NODE_EXECUTABLE)
+        add_test(
+            NAME gupt_windows_relay_v2_integration
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/Tests/run_relay_integration.py
+                --common ${GUPT_COMMON_DIR}
+                --exe $<TARGET_FILE:GuptRelayTests>
+        )
+        set_tests_properties(gupt_windows_relay_v2_integration PROPERTIES TIMEOUT 60)
+    else()
+        message(STATUS "Skipping native relay integration test: Python 3 and Node.js are required")
+    endif()
+endif()
 set_property(TARGET GuptStage4Tests PROPERTY FOLDER "Tests")
 
 add_executable(GuptBridgeHarness
@@ -93,6 +117,11 @@ add_executable(GuptPhase3Tests
 )
 target_include_directories(GuptPhase3Tests PRIVATE ${CORE_INCLUDES})
 target_link_libraries(GuptPhase3Tests PRIVATE gupt::common winhttp bcrypt user32)
+if(MSVC)
+    target_compile_options(GuptPhase3Tests PRIVATE /UNDEBUG)
+endif()
+# Phase 3 is an environment-dependent integration suite: it launches the legacy
+# desktop.main AI backend and is intentionally not registered in default CI.
 set_property(TARGET GuptPhase3Tests PROPERTY FOLDER "Tests")
 
 # ════════════════════════════════════════════════════════

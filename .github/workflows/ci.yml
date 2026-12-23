@@ -29,6 +29,19 @@ jobs:
           ref: mahi_dev_gupt
           path: project-gupt-common
 
+      - name: Set up Node.js for local relay integration tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Python for relay integration tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Common signaling dependencies
+        run: npm ci --prefix project-gupt-common/services/signaling --no-audit --no-fund
+
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:

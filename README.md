@@ -248,3 +248,11 @@ Commit: `389260a` — `fix: align desktop clients with deployable signaling conf
 - Run the Windows CMake build and relay harness against the exact Common branch intended for deployment.
 - Test the existing installed Windows client separately from a newly built branch executable. The Common service's legacy `/relay` compatibility must be addressed before switching production traffic to a server that only accepts `/relay-v2`.
 - Do not infer that STUN, UDP P2P, or ECDH/AES-GCM adapters are active in the normal launcher solely because their library or tests compile; runtime negotiation and security validation remain required.
+
+## 12. Architecture review and expanded test coverage
+
+The Windows repository has useful module boundaries under `Core/Capture`, `Core/Input`, `Core/IPC`, `Core/Lifecycle` and `Core/Network`. The main remaining separation-of-concerns issue is the large `Launcher/main.cpp`, which still coordinates UI, session state, signaling and backend lifecycle. Extract these responsibilities incrementally behind small interfaces; avoid a large rewrite while relay compatibility is being stabilized.
+
+The current CI now registers and runs the Stage 4 named-pipe/screenshot suite through CTest. It also runs the native WinHTTP relay-v2 integration harness against a disposable local Common signaling server. Assertion-based test targets explicitly retain assertions in Release builds. The Phase 3 lifecycle suite still builds but is not run by default because it depends on the legacy `desktop.main` backend; the bridge harness remains a manual cross-process test tool.
+
+See [Architecture quality review and test strategy](https://github.com/WhiteboxHub/project-gupt-common/blob/mahi_dev_gupt/docs/architecture-quality-review.md) for the cross-repository assessment, test matrix and remaining release gaps.
