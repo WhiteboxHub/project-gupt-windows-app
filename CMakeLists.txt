@@ -33,9 +33,15 @@ set(CORE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 # ════════════════════════════════════════════════════════
 add_executable(Gupt WIN32
     Launcher/main.cpp
+    Launcher/LauncherWindow.h
+    Launcher/LauncherWindow.cpp
+    Core/UI/Win32Drawing.h
+    Core/UI/Win32Drawing.cpp
     Shared/Protocol.h
     Core/Capture/ScreenCapturer.h
     Core/Capture/ScreenCapturer.cpp
+    Core/Capture/RemoteFrameDecoder.h
+    Core/Capture/RemoteFrameDecoder.cpp
     Core/Capture/ScreenshotService.h
     Core/Capture/ScreenshotService.cpp
     Core/IPC/NamedPipeBridge.h
@@ -46,6 +52,8 @@ add_executable(Gupt WIN32
     Core/Input/InputInjector.cpp
     Core/Network/TcpNetwork.h
     Core/Network/TcpNetwork.cpp
+    Core/Network/SignalingHttpClient.h
+    Core/Network/SignalingHttpClient.cpp
     resources.rc
 )
 # Native networking adapters from jatin_dev; not enabled by default at runtime.
@@ -79,6 +87,19 @@ if(MSVC)
     target_compile_options(GuptStage4Tests PRIVATE /UNDEBUG)
 endif()
 if(BUILD_TESTING)
+    add_executable(GuptFrameDecoderTests
+        Tests/GuptFrameDecoderTests.cpp
+        Core/Capture/RemoteFrameDecoder.h
+        Core/Capture/RemoteFrameDecoder.cpp
+    )
+    target_include_directories(GuptFrameDecoderTests PRIVATE ${CORE_INCLUDES})
+    target_link_libraries(GuptFrameDecoderTests PRIVATE gupt::common ole32 oleaut32 windowscodecs shlwapi)
+    if(MSVC)
+        target_compile_options(GuptFrameDecoderTests PRIVATE /UNDEBUG)
+    endif()
+    add_test(NAME gupt_windows_frame_decoder_validation COMMAND GuptFrameDecoderTests)
+    set_tests_properties(gupt_windows_frame_decoder_validation PROPERTIES TIMEOUT 30)
+
     add_test(NAME gupt_windows_stage4_ipc_and_screenshot COMMAND GuptStage4Tests)
     set_tests_properties(gupt_windows_stage4_ipc_and_screenshot PROPERTIES TIMEOUT 90)
 

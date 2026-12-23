@@ -256,3 +256,24 @@ The Windows repository has useful module boundaries under `Core/Capture`, `Core/
 The current CI now registers and runs the Stage 4 named-pipe/screenshot suite through CTest. It also runs the native WinHTTP relay-v2 integration harness against a disposable local Common signaling server. Assertion-based test targets explicitly retain assertions in Release builds. The Phase 3 lifecycle suite still builds but is not run by default because it depends on the legacy `desktop.main` backend; the bridge harness remains a manual cross-process test tool.
 
 See [Architecture quality review and test strategy](https://github.com/WhiteboxHub/project-gupt-common/blob/mahi_dev_gupt/docs/architecture-quality-review.md) for the cross-repository assessment, test matrix and remaining release gaps.
+
+
+## 9. Internal module boundaries
+
+The unified launcher is a composition root rather than the owner of every platform concern. The current branch separates these responsibilities:
+
+| Module | Responsibility |
+|---|---|
+| `Launcher/LauncherWindow.cpp` | Startup mode selection and launcher-only Win32 controls |
+| `Core/UI/Win32Drawing.cpp` | Shared rounded-rectangle drawing helper |
+| `Core/Network/SignalingHttpClient.cpp` | HTTP registration requests to the Common signaling service |
+| `Core/Network/WinHttpRelay.h` | Authenticated WebSocket relay transport |
+| `Core/Capture/RemoteFrameDecoder.cpp` | WIC decoding and safe composition of received frame tiles |
+| `Core/Capture/ScreenCapturer.cpp` | Host screen capture |
+| `Core/Input/InputInjector.cpp` | Validated remote mouse and keyboard injection |
+| `Core/IPC/NamedPipeBridge.cpp` | Local AI screenshot/status IPC |
+| `Core/Lifecycle/BackendProcessManager.cpp` | AI backend process lifecycle |
+
+`Launcher/main.cpp` still contains host/client session composition and the viewer's Win32 message handling. The next safe extraction is to move host and client session lifecycles behind dedicated controllers while keeping the UI message handlers thin. This is intentionally incremental because the controller currently coordinates consent, capture, clipboard, frame queues, relay and backend lifecycle.
+
+The frame decoder has a dedicated CTest target for short, oversized and malformed frame packets. Windows CI builds and runs this target alongside the existing IPC and relay suites.
