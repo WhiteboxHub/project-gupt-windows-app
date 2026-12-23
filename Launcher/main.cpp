@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include "Shared/Protocol.h"
 #include "Core/Network/TcpNetwork.h"
@@ -1283,6 +1284,16 @@ static void EnableBestDpiAwareness() {
 }
 
 int WINAPI WinMain(HINSTANCE h, HINSTANCE, LPSTR lpCmdLine, int) {
+    char signalingHost[512] = {};
+    DWORD hostLen = GetEnvironmentVariableA("GUPT_SIGNALING_HOST", signalingHost, static_cast<DWORD>(sizeof(signalingHost)));
+    if (hostLen > 0 && hostLen < sizeof(signalingHost)) g_SignalingHost = signalingHost;
+    char signalingPort[16] = {};
+    DWORD portLen = GetEnvironmentVariableA("GUPT_SIGNALING_PORT", signalingPort, static_cast<DWORD>(sizeof(signalingPort)));
+    if (portLen > 0 && portLen < sizeof(signalingPort)) {
+        char* end = nullptr;
+        long parsedPort = strtol(signalingPort, &end, 10);
+        if (end != signalingPort && *end == 0 && parsedPort > 0 && parsedPort <= 65535) g_SignalingPort = static_cast<int>(parsedPort);
+    }
     EnableBestDpiAwareness(); CoInitializeEx(0, COINIT_MULTITHREADED);
     if (lpCmdLine && *lpCmdLine) {
         std::string args(lpCmdLine);
