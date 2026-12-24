@@ -20,6 +20,7 @@ public:
 
     bool Initialize();
     void Reset();
+    bool GetDesktopBounds(RECT& outBounds) const;
     bool CaptureNextFrame(std::vector<uint8_t>& outPixels, uint32_t& outWidth, uint32_t& outHeight);
     bool GetLastDirtyBounds(uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) const;
     bool CaptureNextFrameJpeg(std::vector<uint8_t>& outJpeg, uint32_t& outWidth, uint32_t& outHeight, int quality);
@@ -32,6 +33,7 @@ private:
     ComPtr<IDXGIOutputDuplication> m_DeskDupl;
     uint32_t m_Width = 0;
     uint32_t m_Height = 0;
+    RECT m_DesktopBounds = { 0, 0, 0, 0 };
     RECT m_LastDirtyBounds = { 0, 0, 0, 0 };
     bool m_HasLastDirtyBounds = false;
 };

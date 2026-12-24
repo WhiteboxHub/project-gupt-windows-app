@@ -41,9 +41,16 @@ int main() {
     gupt::core::network::TcpServer server(8080);
     gupt::core::input::InputInjector injector;
     gupt::core::capture::ScreenCapturer capturer;
-    
-    injector.Initialize();
-    capturer.Initialize();
+
+    if (!capturer.Initialize()) {
+        std::cerr << "Failed to initialize desktop capture." << std::endl;
+        return 1;
+    }
+    RECT capturedMonitorBounds{};
+    if (!capturer.GetDesktopBounds(capturedMonitorBounds) || !injector.Initialize(capturedMonitorBounds)) {
+        std::cerr << "Failed to determine captured-monitor bounds for remote input." << std::endl;
+        return 1;
+    }
 
     // Echo-guard: tracks text the host clipboard just received FROM the client.
     // The clipboard watcher thread checks against this to avoid sending it back.
@@ -191,6 +198,10 @@ int main() {
                 uint32_t w, h;
 
                 if (capturer.CaptureNextFrameJpeg(jpegPixels, w, h, 85)) {
+                    RECT updatedCaptureBounds{};
+                    if (capturer.GetDesktopBounds(updatedCaptureBounds)) {
+                        injector.UpdateCaptureBounds(updatedCaptureBounds);
+                    }
                     shared::FrameDataHeader header{0, w, h, w, h, 0, 0, 32, false, GetTickCount64()};
                     ULONGLONG startSend = GetTickCount64();
                     server.SendRaw(shared::SerializeFrame(header, jpegPixels));

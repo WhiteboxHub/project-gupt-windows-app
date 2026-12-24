@@ -529,16 +529,25 @@ static std::vector<uint8_t> MakeConnectRequest() {
 }
 
 static void RunHostMode() {
+    core::input::InputInjector injector;
+    core::capture::ScreenCapturer capturer;
+    if (!capturer.Initialize()) {
+        MessageBoxA(NULL, "GUPT could not initialize desktop capture. Remote hosting cannot start.", "GUPT Host Error", MB_OK | MB_ICONERROR);
+        return;
+    }
+    RECT capturedMonitorBounds{};
+    if (!capturer.GetDesktopBounds(capturedMonitorBounds) || !injector.Initialize(capturedMonitorBounds)) {
+        MessageBoxA(NULL, "GUPT could not determine the captured monitor bounds. Remote input cannot be mapped safely.", "GUPT Host Error", MB_OK | MB_ICONERROR);
+        return;
+    }
     std::thread(PowerKeepAwakeLoop).detach();
 
-    core::input::InputInjector injector;
     core::network::SignalingHttpClient signalingClient(g_SignalingHost, static_cast<unsigned short>(g_SignalingPort));
     std::string json = signalingClient.Get("/register");
     g_CurrentSessionId = JsonString(json, "sessionId");
     std::string hostSecret = JsonString(json, "hostSecret");
     const bool registered = IsHex(g_CurrentSessionId, 8) && IsHex(hostSecret, 64);
     if (!registered) g_CurrentSessionId = "Unavailable (LAN only)";
-    injector.Initialize();
     auto clearConsent = [](int link) {
         std::lock_guard<std::mutex> lock(g_HostConsent);
         if (g_HostLink == link) {
@@ -616,7 +625,6 @@ static void RunHostMode() {
 
     MessageBoxA(NULL, ("Gupt Host is active!\n\nSession ID: " + g_CurrentSessionId).c_str(), "Gupt", MB_OK|MB_ICONINFORMATION);
     core::network::TcpServer server(8080);
-    core::capture::ScreenCapturer capturer; capturer.Initialize();
     server.SetMessageCallback([&](shared::MessageType t, const std::vector<uint8_t>& p) {
         handle(1, t, p, [&](const std::vector<uint8_t>& bytes) { return server.SendRaw(bytes); });
     });
@@ -632,6 +640,10 @@ static void RunHostMode() {
             uint64_t loopStart = GetTickCount64();
             std::vector<uint8_t> raw; uint32_t w, h;
             if(capturer.CaptureNextFrame(raw, w, h)) {
+                RECT updatedCaptureBounds{};
+                if (capturer.GetDesktopBounds(updatedCaptureBounds)) {
+                    injector.UpdateCaptureBounds(updatedCaptureBounds);
+                }
                 uint32_t dx=0, dy=0, dw=0, dh=0;
                 bool hasDirty = capturer.GetLastDirtyBounds(dx, dy, dw, dh);
                 { std::lock_guard<std::mutex> lk(g_EncMtx); g_RawQueue = std::move(raw); g_RawW = w; g_RawH = h; g_DirtyX = dx; g_DirtyY = dy; g_DirtyW = dw; g_DirtyH = dh; g_HasDirtyBounds = hasDirty; }

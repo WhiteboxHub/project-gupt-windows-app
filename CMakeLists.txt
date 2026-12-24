@@ -49,6 +49,7 @@ add_executable(Gupt WIN32
     Core/Lifecycle/BackendProcessManager.h
     Core/Lifecycle/BackendProcessManager.cpp
     Core/Input/InputInjector.h
+    Core/Input/InputCoordinateMapper.h
     Core/Input/InputInjector.cpp
     Core/Network/TcpNetwork.h
     Core/Network/TcpNetwork.cpp
@@ -93,6 +94,15 @@ if(BUILD_TESTING)
         Core/Capture/RemoteFrameDecoder.cpp
     )
     target_include_directories(GuptFrameDecoderTests PRIVATE ${CORE_INCLUDES})
+
+    add_executable(GuptInputMappingTests Tests/GuptInputMappingTests.cpp)
+    target_include_directories(GuptInputMappingTests PRIVATE ${CORE_INCLUDES})
+    if(MSVC)
+        target_compile_options(GuptInputMappingTests PRIVATE /UNDEBUG)
+    endif()
+    add_test(NAME gupt_windows_input_coordinate_mapping COMMAND GuptInputMappingTests)
+    set_tests_properties(gupt_windows_input_coordinate_mapping PROPERTIES TIMEOUT 15)
+    set_property(TARGET GuptInputMappingTests PROPERTY FOLDER "Tests")
     target_link_libraries(GuptFrameDecoderTests PRIVATE gupt::common ole32 oleaut32 windowscodecs shlwapi)
     if(MSVC)
         target_compile_options(GuptFrameDecoderTests PRIVATE /UNDEBUG)
@@ -156,6 +166,7 @@ add_executable(HostAgent
     Core/Capture/ScreenCapturer.h
     Core/Capture/ScreenCapturer.cpp
     Core/Input/InputInjector.h
+    Core/Input/InputCoordinateMapper.h
     Core/Input/InputInjector.cpp
     Core/Network/TcpNetwork.h
     Core/Network/TcpNetwork.cpp
