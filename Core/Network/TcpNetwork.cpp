@@ -1,4 +1,5 @@
 #include "TcpNetwork.h"
+#include <gupt/network/MessageStream.h>
 #include <iostream>
 #include <thread>
 #include <ws2tcpip.h>
@@ -30,7 +31,7 @@ bool TcpServer::Start() {
     serverAddr.sin_port = htons(m_Port);
     serverAddr.sin_addr.s_addr = INADDR_ANY;
 
-    if (bind(m_ListenSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+    if (::bind(m_ListenSocket.load(), (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
         closesocket(m_ListenSocket);
         return false;
     }
@@ -58,6 +59,7 @@ void TcpServer::Stop() {
 }
 
 bool TcpServer::SendRaw(const std::vector<uint8_t>& data) {
+    std::lock_guard<std::mutex> lock(m_SendMutex);
     if (m_ClientSocket == INVALID_SOCKET) return false;
     
     int totalSent = 0;
@@ -66,7 +68,7 @@ bool TcpServer::SendRaw(const std::vector<uint8_t>& data) {
 
     while (totalSent < dataSize) {
         int bytesSent = send(m_ClientSocket, ptr + totalSent, dataSize - totalSent, 0);
-        if (bytesSent == SOCKET_ERROR) return false;
+        if (bytesSent <= 0) return false;
         totalSent += bytesSent;
     }
     return true;
@@ -82,64 +84,28 @@ void TcpServer::AcceptThread() {
             int flag = 1;
             setsockopt(clientSocket, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
             
-            if (m_ClientSocket != INVALID_SOCKET) {
-                closesocket(m_ClientSocket);
+            SOCKET expected = INVALID_SOCKET;
+            if (!m_ClientSocket.compare_exchange_strong(expected, clientSocket)) {
+                closesocket(clientSocket); continue;
             }
-            m_ClientSocket = clientSocket;
-            std::thread(&TcpServer::ReceiveThread, this).detach();
+            std::thread(&TcpServer::ReceiveThread, this, clientSocket).detach();
         }
     }
 }
 
-void TcpServer::ReceiveThread() {
-    std::vector<uint8_t> buffer(65536); // Use a larger chunk size
-    std::vector<uint8_t> messageBuffer;
-    size_t readPos = 0;
-
-    while (m_IsRunning && m_ClientSocket != INVALID_SOCKET) {
-        int bytesReceived = recv(m_ClientSocket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
-        
-        if (bytesReceived > 0) {
-            messageBuffer.insert(messageBuffer.end(), buffer.begin(), buffer.begin() + bytesReceived);
-
-            while (messageBuffer.size() - readPos >= sizeof(shared::MessageHeader)) {
-                shared::MessageHeader* header = reinterpret_cast<shared::MessageHeader*>(messageBuffer.data() + readPos);
-                uint32_t totalMessageSize = sizeof(shared::MessageHeader) + header->payloadSize;
-
-                // Sanity check preventing OOM crashes on broken streams
-                if (totalMessageSize > 150000000) {
-                    closesocket(m_ClientSocket);
-                    m_ClientSocket = INVALID_SOCKET;
-                    break;
-                }
-
-                if (messageBuffer.size() - readPos >= totalMessageSize) {
-                    // Extract strictly the payload, omitting the header bytes!
-                    std::vector<uint8_t> msgData(messageBuffer.data() + readPos + sizeof(shared::MessageHeader), messageBuffer.data() + readPos + totalMessageSize);
-                    
-                    if (m_Callback) {
-                        m_Callback(header->type, msgData);
-                    }
-
-                    readPos += totalMessageSize;
-                } else {
-                    // Not enough bytes yet, wait for next recv
-                    break;
-                }
-            }
-
-            if (readPos > messageBuffer.size() / 2) {
-                messageBuffer.erase(messageBuffer.begin(), messageBuffer.begin() + readPos);
-                readPos = 0;
-            }
-        } else if (bytesReceived == 0 || bytesReceived == SOCKET_ERROR) {
-            closesocket(m_ClientSocket);
-            m_ClientSocket = INVALID_SOCKET;
-            if (m_Callback) {
-                m_Callback(shared::MessageType::Disconnect, {});
-            }
-            break;
-        }
+void TcpServer::ReceiveThread(SOCKET socket) {
+    std::vector<uint8_t> buffer(65536);
+    shared::MessageStream stream;
+    while (m_IsRunning && m_ClientSocket == socket) {
+        int n = recv(socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+        if (n <= 0 || !stream.Feed(buffer.data(), static_cast<size_t>(n), m_Callback)) break;
+    }
+    if (m_ClientSocket == socket) {
+        // Reset application approval before making this slot available to another connection.
+        if (m_Callback) m_Callback(shared::MessageType::Disconnect, {});
+        std::lock_guard<std::mutex> lock(m_SendMutex);
+        SOCKET expected = socket;
+        if (m_ClientSocket.compare_exchange_strong(expected, INVALID_SOCKET)) closesocket(socket);
     }
 }
 
@@ -162,7 +128,7 @@ bool TcpClient::Connect(const std::string& host, uint16_t port) {
     sockaddr_in serverAddr = {};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_port = htons(port);
-    inet_pton(AF_INET, host.c_str(), &serverAddr.sin_addr);
+    if (inet_pton(AF_INET, host.c_str(), &serverAddr.sin_addr) != 1) { closesocket(m_Socket); m_Socket = INVALID_SOCKET; return false; }
 
     // Set non-blocking mode for timed connect (2 second timeout)
     u_long nonBlocking = 1;
@@ -202,7 +168,7 @@ bool TcpClient::Connect(const std::string& host, uint16_t port) {
     setsockopt(m_Socket, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
 
     m_IsConnected = true;
-    std::thread(&TcpClient::ReceiveThread, this).detach();
+    std::thread(&TcpClient::ReceiveThread, this, m_Socket.load()).detach();
     return true;
 }
 
@@ -215,6 +181,7 @@ void TcpClient::Disconnect() {
 }
 
 bool TcpClient::SendRaw(const std::vector<uint8_t>& data) {
+    std::lock_guard<std::mutex> lock(m_SendMutex);
     if (m_Socket == INVALID_SOCKET || !m_IsConnected) return false;
     
     int totalSent = 0;
@@ -223,57 +190,22 @@ bool TcpClient::SendRaw(const std::vector<uint8_t>& data) {
 
     while (totalSent < dataSize) {
         int bytesSent = send(m_Socket, ptr + totalSent, dataSize - totalSent, 0);
-        if (bytesSent == SOCKET_ERROR) return false;
+        if (bytesSent <= 0) return false;
         totalSent += bytesSent;
     }
     return true;
 }
 
-void TcpClient::ReceiveThread() {
+void TcpClient::ReceiveThread(SOCKET socket) {
     std::vector<uint8_t> buffer(65536);
-    std::vector<uint8_t> messageBuffer;
-    size_t readPos = 0;
-
-    while (m_IsConnected && m_Socket != INVALID_SOCKET) {
-        int bytesReceived = recv(m_Socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
-        
-        if (bytesReceived > 0) {
-            messageBuffer.insert(messageBuffer.end(), buffer.begin(), buffer.begin() + bytesReceived);
-
-            while (messageBuffer.size() - readPos >= sizeof(shared::MessageHeader)) {
-                shared::MessageHeader* header = reinterpret_cast<shared::MessageHeader*>(messageBuffer.data() + readPos);
-                uint32_t totalMessageSize = sizeof(shared::MessageHeader) + header->payloadSize;
-
-                if (totalMessageSize > 150000000) { // Increased tolerance to 150MB just in case
-                    Disconnect();
-                    break;
-                }
-
-                if (messageBuffer.size() - readPos >= totalMessageSize) {
-                    // Extract strictly the payload, omitting the header bytes!
-                    std::vector<uint8_t> msgData(messageBuffer.data() + readPos + sizeof(shared::MessageHeader), messageBuffer.data() + readPos + totalMessageSize);
-                    
-                    if (m_Callback) {
-                        m_Callback(header->type, msgData);
-                    }
-
-                    readPos += totalMessageSize;
-                } else {
-                    break;
-                }
-            }
-            
-            if (readPos > messageBuffer.size() / 2) {
-                messageBuffer.erase(messageBuffer.begin(), messageBuffer.begin() + readPos);
-                readPos = 0;
-            }
-        } else if (bytesReceived == 0 || bytesReceived == SOCKET_ERROR) {
-            Disconnect();
-            if (m_Callback) {
-                m_Callback(shared::MessageType::Disconnect, {});
-            }
-            break;
-        }
+    shared::MessageStream stream;
+    while (m_IsConnected && m_Socket == socket) {
+        int n = recv(socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+        if (n <= 0 || !stream.Feed(buffer.data(), static_cast<size_t>(n), m_Callback)) break;
+    }
+    if (m_Socket == socket) {
+        if (m_Callback) m_Callback(shared::MessageType::Disconnect, {});
+        Disconnect();
     }
 }
 

@@ -14,27 +14,9 @@
 #include <thread>
 #include <vector>
 
+#include <gupt/lifecycle/BackendContracts.h>
+
 namespace gupt::core::lifecycle {
-
-enum class BackendState {
-    Stopped,
-    Starting,
-    ReadyManaged,
-    ReadyExternal,
-    Restarting,
-    Failed,
-};
-
-struct BackendManagerConfig {
-    uint16_t port = 8765;
-    uint32_t startupTimeoutMs = 30000;
-    uint32_t healthIntervalMs = 1500;
-    uint32_t shutdownTimeoutMs = 3000;
-    uint32_t maxRestarts = 5;
-    std::string commandOverride;
-    std::string workingDirOverride;
-    std::string logFilePath;
-};
 
 class BackendProcessManager {
 public:

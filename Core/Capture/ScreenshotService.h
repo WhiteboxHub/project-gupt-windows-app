@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include <gupt/capture/FrameContracts.h>
 #include "../IPC/NamedPipeBridge.h"
 
 namespace gupt {
@@ -22,14 +23,6 @@ struct RemoteFrameView {
     const uint32_t* frameHeight = nullptr;
     const bool* isConnected = nullptr;
     const bool* usingRelay = nullptr;
-};
-
-struct CopiedRemoteFrame {
-    bool connected = false;
-    bool usingRelay = false;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    std::vector<uint8_t> bgraPixels;
 };
 
 // Provides user-authorized snapshots of the latest remote Host frame displayed by Gupt Client.
