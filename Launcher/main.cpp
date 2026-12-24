@@ -20,7 +20,6 @@
 #include <cmath>
 #include <shlobj.h>
 #include "Shared/Protocol.h"
-#include "Core/Recording/RecordingProtocol.h"
 #include "Core/Recording/ScreenRecorder.h"
 #include "Core/Recording/AudioCapture.h"
 #include "Core/Network/TcpNetwork.h"
@@ -637,11 +636,11 @@ static void RunHostMode() {
                 injector.IngestMouseEvent(event);
         } else if (t == shared::MessageType::KeyboardEvent && p.size() == sizeof(shared::KeyboardEvent) && p[2] <= 1) {
             shared::KeyboardEvent event{}; memcpy(&event, p.data(), sizeof(event)); injector.IngestKeyboardEvent(event);
-        } else if (t == gupt::core::recording::kRecordingStateMessage &&
-                   p.size() == sizeof(gupt::core::recording::RecordingNotice)) {
-            gupt::core::recording::RecordingNotice notice{};
-            memcpy(&notice, p.data(), sizeof(notice));
-            ShowRecordingNotice(notice.recording);
+        } else if (t == shared::MessageType::RecordingState) {
+            bool isRecording = false;
+            if (shared::ParseRecordingState(p, isRecording)) {
+                ShowRecordingNotice(isRecording);
+            }
         } else if (t == shared::MessageType::RefreshRequest) {
             g_ForceFullScan = true;
         } else if(g_ClipboardSyncEnabled && t == shared::MessageType::ClipboardText && p.size() <= 1024*1024) {
@@ -750,8 +749,7 @@ static std::wstring RecordingsDir() {
 }
 
 static void NotifyHostRecording(bool on) {
-    gupt::core::recording::RecordingNotice n = {on};
-    PushEv(gupt::shared::SerializeMessage(gupt::core::recording::kRecordingStateMessage, n));
+    PushEv(gupt::shared::SerializeRecordingState(on));
 }
 
 static void RecordingLoop() {
@@ -770,18 +768,29 @@ static void RecordingLoop() {
     };
 
     auto setNote = [](const std::string& n) { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecAudioNote = n; };
+    auto setError = [](const std::string& n) { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecError = n; };
 
     // Audio is driven by the wall clock (anchored to the recorder's start), so it stays in step with the video.
-    auto pumpAudio = [&]() {
-        if(!g_RecHasAudio) return;
+    auto pumpAudio = [&]() -> bool {
+        if(!g_RecHasAudio) return true;
         uint64_t target = (GetTickCount64() - rec.StartTick()) * 48;      // 48 kHz frames that should exist by now
         uint64_t written = rec.AudioFrames();
-        if(target <= written + 480) return;                              // write in chunks of >= 10 ms
+        if(target <= written + 480) return true;                         // write in chunks of >= 10 ms
         uint32_t n = (uint32_t)std::min<uint64_t>(target - written, 48000);
-        abuf.resize((size_t)n * 2); audio.Pull(abuf.data(), n); rec.WriteAudio(abuf.data(), n);
+        abuf.resize((size_t)n * 2);
+        audio.Pull(abuf.data(), n);
+        if(!rec.WriteAudio(abuf.data(), n)) {
+            setError("Audio recording failed: " + rec.LastError());
+            return false;
+        }
+        return true;
     };
     auto finish = [&](bool resetSeq) {
-        rec.Stop(); audio.Stop(); g_RecActive = false; g_RecHasAudio = false;
+        const bool finalized = rec.Stop();
+        if(!finalized && !rec.LastError().empty()) {
+            setError("Could not finalize recording: " + rec.LastError());
+        }
+        audio.Stop(); g_RecActive = false; g_RecHasAudio = false;
         if(resetSeq) seqAtStop = g_FrameSeq;
         NotifyHostRecording(false);
     };
@@ -789,14 +798,17 @@ static void RecordingLoop() {
     while(!g_RecQuit) {
         bool want = g_RecEnabled && g_IsConnected;
         if(rec.IsActive()) {
-            if(!want) { finish(true); }
-            else {
-                pumpAudio();
+            if(!want) {
+                finish(true);
+            } else if(!pumpAudio()) {
+                g_RecEnabled = false;
+                finish(true);
+            } else {
                 grabFrame();
                 if(snap.size() < (size_t)sw * sh * 4 || (sw & ~1u) != rec.Width() || (sh & ~1u) != rec.Height()) {
                     finish(false);                       // host resolution changed: close this file, next frame starts a new one
                 } else if(!rec.WriteFrame(snap.data(), sw, sh)) {
-                    { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecError = "Recording stopped: " + rec.LastError(); }
+                    setError("Video recording failed: " + rec.LastError());
                     g_RecEnabled = false; finish(true);
                 } else if(GetTickCount64() - lastNotify > 2000) { lastNotify = GetTickCount64(); NotifyHostRecording(true); }
             }
@@ -821,17 +833,21 @@ static void RecordingLoop() {
                 if(started) {
                     g_RecHasAudio = haveAudio; if(haveAudio) audio.Flush();
                     g_RecStartTick = GetTickCount64(); g_RecActive = true;
-                    rec.WriteFrame(snap.data(), sw, sh);
+                    if(!rec.WriteFrame(snap.data(), sw, sh)) {
+                        setError("Initial video frame failed: " + rec.LastError());
+                        g_RecEnabled = false;
+                        finish(true);
+                    }
                 } else {
                     audio.Stop();
-                    { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecError = "Could not start: " + rec.LastError(); }
+                    setError("Could not start: " + rec.LastError());
                     g_RecEnabled = false; NotifyHostRecording(false);
                 }
             } else audio.Stop();
         }
         Sleep(1000 / kFps);
     }
-    if(rec.IsActive()) { rec.Stop(); audio.Stop(); g_RecActive = false; g_RecHasAudio = false; NotifyHostRecording(false); }
+    if(rec.IsActive()) finish(true);
     CoUninitialize();
 }
 

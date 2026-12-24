@@ -32,25 +32,56 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Configure and build Windows x64
+      - name: Checkout Common contracts
+        uses: actions/checkout@v4
+        with:
+          repository: WhiteboxHub/project-gupt-common
+          ref: mahi_dev_gupt
+          path: project-gupt-common
+          persist-credentials: false
+
+      - name: Set up Node.js for signaling integration tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Python for relay integration tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Common signaling dependencies
+        run: npm ci --prefix project-gupt-common/services/signaling --no-audit --no-fund
+
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure Windows x64 and Common tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S . -B build-release -G "Visual Studio 18 2026" -A x64
-          cmake --build build-release --target Gupt --config Release
+          cmake -S . -B build-release -G "Visual Studio 18 2026" -A x64 -DGUPT_COMMON_DIR="${{ github.workspace }}/project-gupt-common" -DGUPT_COMMON_BUILD_TESTS=ON
+
+      - name: Build application and native test targets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build-release --config Release --target Gupt gupt_common_tests GuptRelayTests GuptStage4Tests GuptFrameDecoderTests GuptInputMappingTests GuptBridgeHarness GuptPhase3Tests --parallel
           if (!(Test-Path 'build-release/Release/Gupt.exe' -PathType Leaf)) {
             throw 'Gupt.exe was not produced at the expected path'
           }
 
-      - name: Run available CTest tests
+      - name: Run registered CTest suite
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           ctest --test-dir build-release -C Release --output-on-failure
-          # No registered tests does not establish application stability.
-          # Manual two-PC QA is required before publishing.
+          # Manual two-PC QA is still required before publishing.
 
       - name: Prepare executable and checksum
         shell: pwsh

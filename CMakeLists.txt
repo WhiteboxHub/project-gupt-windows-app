@@ -55,7 +55,6 @@ add_executable(Gupt WIN32
     Core/Network/TcpNetwork.cpp
     Core/Network/SignalingHttpClient.h
     Core/Network/SignalingHttpClient.cpp
-    Core/Recording/RecordingProtocol.h
     Core/Recording/ScreenRecorder.h
     Core/Recording/ScreenRecorder.cpp
     Core/Recording/AudioCapture.h
