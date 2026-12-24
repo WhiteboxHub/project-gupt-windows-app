@@ -51,7 +51,7 @@ jobs:
         run: cmake -S . -B build -A x64 -DGUPT_COMMON_DIR="${{ github.workspace }}/project-gupt-common" -DGUPT_COMMON_BUILD_TESTS=ON
 
       - name: Build application and native test targets
-        run: cmake --build build --config Release --target Gupt GuptRelayTests GuptStage4Tests GuptFrameDecoderTests GuptBridgeHarness GuptPhase3Tests --parallel
+        run: cmake --build build --config Release --target Gupt gupt_common_tests GuptRelayTests GuptStage4Tests GuptFrameDecoderTests GuptBridgeHarness GuptPhase3Tests --parallel
 
       - name: Run registered tests
         run: ctest --test-dir build -C Release --output-on-failure
