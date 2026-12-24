@@ -18,7 +18,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <shlobj.h>
 #include "Shared/Protocol.h"
+#include "Core/Recording/RecordingProtocol.h"
+#include "Core/Recording/ScreenRecorder.h"
+#include "Core/Recording/AudioCapture.h"
 #include "Core/Network/TcpNetwork.h"
 #include "Core/Network/WinHttpRelay.h"
 #include "Core/Network/SignalingHttpClient.h"
@@ -159,7 +163,17 @@ static HDC g_BackDC = NULL; static HBITMAP g_BackBmp = NULL;
 static RECT g_SavedRect={0,0,800,600}, g_TabRect, g_CloseBtnRect, g_FullscreenBtnRect;
 static std::string g_lastFromClient, g_clientLastFromHost, g_clientLastSent;
 
-// Unified AI Assistant Panel Layout & Embedded Child State (Phase 2 & 3)
+static std::atomic<bool> g_RecEnabled{false}, g_RecActive{false}, g_RecQuit{false};
+static std::atomic<uint64_t> g_FrameSeq{0}, g_RecStartTick{0};
+static std::mutex g_RecMtx;                       // guards g_RecError
+static std::string g_RecError;
+static std::thread g_RecThread;
+static RECT g_RecToggleRect = {0,0,0,0}, g_RecAudioRect = {0,0,0,0};
+static std::atomic<int> g_RecAudioMode{3};        // bit 0 = microphone, bit 1 = system audio (0 = off, 3 = both)
+static std::atomic<bool> g_RecHasAudio{false};
+static std::string g_RecAudioNote;                // guarded by g_RecMtx
+
+// Unified AI Assistant Panel & Embedded Child State (Phase 2 & 3)
 static const UINT WM_APP_AI_PANEL_READY = WM_APP + 101;
 static const UINT WM_APP_BACKEND_READY = WM_APP + 102;
 static const UINT WM_APP_BACKEND_STATUS = WM_APP + 103;
@@ -528,6 +542,46 @@ static std::vector<uint8_t> MakeConnectRequest() {
     return gupt::shared::SerializeMessage(gupt::shared::MessageType::ConnectRequest, req);
 }
 
+static HWND g_hRecBanner = NULL;
+static std::atomic<uint64_t> g_RecNoticeTick{0};
+
+static LRESULT CALLBACK RecBannerProc(HWND hw, UINT m, WPARAM w, LPARAM l) {
+    switch(m) {
+    case WM_PAINT: { // solid red dot (the window itself is clipped to a circle)
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hw, &ps); RECT r; GetClientRect(hw, &r);
+        HBRUSH b = CreateSolidBrush(RGB(220, 30, 45)); FillRect(dc, &r, b); DeleteObject(b);
+        EndPaint(hw, &ps); return 0;
+    }
+    case WM_TIMER: // hide if the client stops refreshing the notice (e.g. it crashed or disconnected)
+        if(IsWindowVisible(hw) && GetTickCount64() - g_RecNoticeTick > 6000) ShowWindow(hw, SW_HIDE);
+        return 0;
+    case WM_APP + 1:
+        if(w) SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        else ShowWindow(hw, SW_HIDE);
+        return 0;
+    }
+    return DefWindowProcW(hw, m, w, l);
+}
+
+static void RecBannerThread() {
+    WNDCLASSEXW wc = {sizeof(WNDCLASSEXW)}; wc.lpfnWndProc = RecBannerProc; wc.hInstance = GetModuleHandle(NULL);
+    wc.lpszClassName = L"GuptRecBanner"; wc.hCursor = LoadCursor(NULL, IDC_ARROW); RegisterClassExW(&wc);
+    const int bw = 18, bh = 18;   // small red dot on the left edge of the screen
+    HWND hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        L"GuptRecBanner", L"Gupt recording notice", WS_POPUP, 12, 12, bw, bh, NULL, NULL, wc.hInstance, NULL);
+    if(!hw) return;
+    SetWindowRgn(hw, CreateEllipticRgn(0, 0, bw + 1, bh + 1), FALSE);
+    SetLayeredWindowAttributes(hw, 0, 240, LWA_ALPHA);
+    SetTimer(hw, 1, 1000, NULL);
+    g_hRecBanner = hw;
+    MSG msg; while(GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
+}
+
+static void ShowRecordingNotice(bool on) {
+    g_RecNoticeTick = GetTickCount64();
+    if(g_hRecBanner) PostMessage(g_hRecBanner, WM_APP + 1, on ? 1 : 0, 0);
+}
+
 static void RunHostMode() {
     core::input::InputInjector injector;
     core::capture::ScreenCapturer capturer;
@@ -541,6 +595,8 @@ static void RunHostMode() {
         return;
     }
     std::thread(PowerKeepAwakeLoop).detach();
+
+    std::thread(RecBannerThread).detach();
 
     core::network::SignalingHttpClient signalingClient(g_SignalingHost, static_cast<unsigned short>(g_SignalingPort));
     std::string json = signalingClient.Get("/register");
@@ -581,6 +637,11 @@ static void RunHostMode() {
                 injector.IngestMouseEvent(event);
         } else if (t == shared::MessageType::KeyboardEvent && p.size() == sizeof(shared::KeyboardEvent) && p[2] <= 1) {
             shared::KeyboardEvent event{}; memcpy(&event, p.data(), sizeof(event)); injector.IngestKeyboardEvent(event);
+        } else if (t == gupt::core::recording::kRecordingStateMessage &&
+                   p.size() == sizeof(gupt::core::recording::RecordingNotice)) {
+            gupt::core::recording::RecordingNotice notice{};
+            memcpy(&notice, p.data(), sizeof(notice));
+            ShowRecordingNotice(notice.recording);
         } else if (t == shared::MessageType::RefreshRequest) {
             g_ForceFullScan = true;
         } else if(g_ClipboardSyncEnabled && t == shared::MessageType::ClipboardText && p.size() <= 1024*1024) {
@@ -667,9 +728,175 @@ void ProcessFrame(const std::vector<uint8_t>& packet, HWND) {
         g_FrameH,
         g_FrameDirty
     );
+    g_FrameSeq.fetch_add(1, std::memory_order_relaxed);
 }
 
 LRESULT CALLBACK KbdHookProc(int code, WPARAM wp, LPARAM lp);
+
+static std::wstring RecordingsDir() {
+    // Saved to <Downloads>\Gupt (falls back to <Videos>\Gupt, then the temp folder).
+    static const KNOWNFOLDERID kFolderDownloads = {0x374DE290, 0x123F, 0x4565, {0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B}};
+    wchar_t base[MAX_PATH] = {0};
+    PWSTR known = NULL;
+    if(SUCCEEDED(SHGetKnownFolderPath(kFolderDownloads, KF_FLAG_CREATE, NULL, &known)) && known && wcslen(known) < MAX_PATH) wcscpy(base, known);
+    if(known) CoTaskMemFree(known);
+    if(!base[0] && FAILED(SHGetFolderPathW(NULL, CSIDL_MYVIDEO | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, base))) {
+        GetTempPathW(MAX_PATH, base);
+        size_t n = wcslen(base); if(n > 0 && base[n-1] == L'\\') base[n-1] = 0;
+    }
+    std::wstring dir = std::wstring(base) + L"\\Gupt";
+    CreateDirectoryW(dir.c_str(), NULL);
+    return dir;
+}
+
+static void NotifyHostRecording(bool on) {
+    gupt::core::recording::RecordingNotice n = {on};
+    PushEv(gupt::shared::SerializeMessage(gupt::core::recording::kRecordingStateMessage, n));
+}
+
+static void RecordingLoop() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    gupt::core::recording::ScreenRecorder rec;
+    gupt::core::recording::AudioCapture audio;
+    const uint32_t kFps = 15;
+    uint64_t seqAtStop = g_FrameSeq;      // only start once *new* frames arrive (not a stale one after reconnect)
+    uint64_t lastNotify = 0;
+    std::vector<uint8_t> snap; uint32_t sw = 0, sh = 0;
+    std::vector<int16_t> abuf;
+    uint64_t snapSeq = (uint64_t)-1;       // frame sequence number that `snap` holds
+    auto grabFrame = [&]() {               // copy the latest frame only if it changed (keeps the lock free for the viewer)
+        if(snapSeq == g_FrameSeq.load() && !snap.empty()) return;
+        std::lock_guard<std::mutex> lk(g_FrameMutex); sw = g_FrameW; sh = g_FrameH; snap = g_LatestFrame; snapSeq = g_FrameSeq.load();
+    };
+
+    auto setNote = [](const std::string& n) { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecAudioNote = n; };
+
+    // Audio is driven by the wall clock (anchored to the recorder's start), so it stays in step with the video.
+    auto pumpAudio = [&]() {
+        if(!g_RecHasAudio) return;
+        uint64_t target = (GetTickCount64() - rec.StartTick()) * 48;      // 48 kHz frames that should exist by now
+        uint64_t written = rec.AudioFrames();
+        if(target <= written + 480) return;                              // write in chunks of >= 10 ms
+        uint32_t n = (uint32_t)std::min<uint64_t>(target - written, 48000);
+        abuf.resize((size_t)n * 2); audio.Pull(abuf.data(), n); rec.WriteAudio(abuf.data(), n);
+    };
+    auto finish = [&](bool resetSeq) {
+        rec.Stop(); audio.Stop(); g_RecActive = false; g_RecHasAudio = false;
+        if(resetSeq) seqAtStop = g_FrameSeq;
+        NotifyHostRecording(false);
+    };
+
+    while(!g_RecQuit) {
+        bool want = g_RecEnabled && g_IsConnected;
+        if(rec.IsActive()) {
+            if(!want) { finish(true); }
+            else {
+                pumpAudio();
+                grabFrame();
+                if(snap.size() < (size_t)sw * sh * 4 || (sw & ~1u) != rec.Width() || (sh & ~1u) != rec.Height()) {
+                    finish(false);                       // host resolution changed: close this file, next frame starts a new one
+                } else if(!rec.WriteFrame(snap.data(), sw, sh)) {
+                    { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecError = "Recording stopped: " + rec.LastError(); }
+                    g_RecEnabled = false; finish(true);
+                } else if(GetTickCount64() - lastNotify > 2000) { lastNotify = GetTickCount64(); NotifyHostRecording(true); }
+            }
+        } else if(want && g_FrameSeq > seqAtStop) {
+            NotifyHostRecording(true); lastNotify = GetTickCount64();       // tell the host before anything is stored
+
+            int mode = g_RecAudioMode;
+            bool haveAudio = false; std::string note;
+            if(mode != 0) { haveAudio = audio.Start((mode & 1) != 0, (mode & 2) != 0); note = audio.Notes(); }
+
+            snapSeq = (uint64_t)-1; grabFrame();
+            if(!snap.empty() && snap.size() >= (size_t)sw * sh * 4) {
+                SYSTEMTIME st; GetLocalTime(&st);
+                wchar_t name[64]; _snwprintf(name, 64, L"\\%04d-%02d-%02d %02d-%02d-%02d.mp4", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond); name[63] = 0;
+                std::wstring path = RecordingsDir() + name;
+                bool started = rec.Start(path, sw, sh, kFps, haveAudio);
+                if(!started && haveAudio) {                              // e.g. no AAC encoder: fall back to video only
+                    audio.Stop(); haveAudio = false; note += "Audio encoder unavailable - video only. ";
+                    started = rec.Start(path, sw, sh, kFps, false);
+                }
+                setNote(note);
+                if(started) {
+                    g_RecHasAudio = haveAudio; if(haveAudio) audio.Flush();
+                    g_RecStartTick = GetTickCount64(); g_RecActive = true;
+                    rec.WriteFrame(snap.data(), sw, sh);
+                } else {
+                    audio.Stop();
+                    { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecError = "Could not start: " + rec.LastError(); }
+                    g_RecEnabled = false; NotifyHostRecording(false);
+                }
+            } else audio.Stop();
+        }
+        Sleep(1000 / kFps);
+    }
+    if(rec.IsActive()) { rec.Stop(); audio.Stop(); g_RecActive = false; g_RecHasAudio = false; NotifyHostRecording(false); }
+    CoUninitialize();
+}
+
+static const wchar_t* AudioModeLabel(int mode) {
+    switch(mode) { case 1: return L"Audio: Mic only"; case 2: return L"Audio: System only"; case 3: return L"Audio: Mic + System"; }
+    return L"Audio: Off";
+}
+
+static void DrawRecordingPanel() {
+    HDC dc = g_BackDC; int x0 = g_SidebarX + 20, x1 = GetViewerWidth() - 20;
+    bool on = g_RecEnabled, active = g_RecActive;
+
+    // Row: label + switch
+    g_RecToggleRect = {x0, 290, x1, 340};
+    core::ui::DrawRoundedRect(dc, g_RecToggleRect, 8, CLR_BG, CLR_BORDER, 1);
+    RECT lr = {x0 + 14, 290, x1 - 70, 340};
+    DrawTextW(dc, L"Recording", -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT pill = {x1 - 58, 303, x1 - 14, 327};
+    core::ui::DrawRoundedRect(dc, pill, 24, on ? RGB(50,180,50) : RGB(235,235,240), CLR_BORDER, 1);
+    int kx = on ? pill.right - 22 : pill.left + 2;
+    HBRUSH kb = CreateSolidBrush(on ? RGB(255,255,255) : RGB(190,190,196)); HBRUSH okb = (HBRUSH)SelectObject(dc, kb);
+    HPEN np = (HPEN)GetStockObject(NULL_PEN); HPEN onp = (HPEN)SelectObject(dc, np);
+    Ellipse(dc, kx, pill.top + 2, kx + 20, pill.bottom - 2);
+    SelectObject(dc, onp); SelectObject(dc, okb); DeleteObject(kb);
+
+    // Audio source button (cycles Mic + System -> Mic -> System -> Off); locked while recording
+    int mode = g_RecAudioMode;
+    g_RecAudioRect = {x0, 382, x1, 426};
+    core::ui::DrawRoundedRect(dc, g_RecAudioRect, 8, CLR_BG, CLR_BORDER, 1);
+    SetTextColor(dc, active ? CLR_SUBTEXT : CLR_TEXT);
+    DrawTextW(dc, AudioModeLabel(mode), -1, &g_RecAudioRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(dc, CLR_TEXT);
+
+    // Status + notes use the smaller body font
+    HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT); HFONT of = (HFONT)SelectObject(dc, f);
+    std::wstring status; COLORREF sc = CLR_SUBTEXT; std::string err, note;
+    { std::lock_guard<std::mutex> lk(g_RecMtx); err = g_RecError; note = g_RecAudioNote; }
+    if(active) {
+        uint64_t sec = (GetTickCount64() - g_RecStartTick) / 1000; wchar_t b[64];
+        _snwprintf(b, 64, L"\u25CF REC  %02u:%02u%s", (unsigned)(sec / 60), (unsigned)(sec % 60), (mode != 0 && !g_RecHasAudio) ? L"  (no audio)" : L""); b[63] = 0;
+        status = b; sc = RGB(255, 90, 90);
+    } else if(!err.empty()) { status = std::wstring(err.begin(), err.end()); sc = RGB(255, 150, 90); }
+    else if(on) status = g_IsConnected ? L"Armed: starts when screen is live" : L"Armed: starts when connected";
+    else status = L"Recording is OFF";
+    SetTextColor(dc, sc);
+    RECT sr = {x0, 346, x1, 372}; DrawTextW(dc, status.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    if(!note.empty()) {
+        std::wstring wn(note.begin(), note.end()); SetTextColor(dc, RGB(255, 150, 90));
+        RECT nr = {x0, 434, x1, 500}; DrawTextW(dc, wn.c_str(), -1, &nr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    }
+    SelectObject(dc, of); SetTextColor(dc, CLR_TEXT);
+}
+
+static void HandleRecordingClick(HWND, POINT pt) {
+    if(PtInRect(&g_RecToggleRect, pt)) {
+        bool turningOn = !g_RecEnabled;
+        if(turningOn) { std::lock_guard<std::mutex> lk(g_RecMtx); g_RecError.clear(); g_RecAudioNote.clear(); }
+        g_RecEnabled = turningOn; return;
+    }
+    if(PtInRect(&g_RecAudioRect, pt) && !g_RecActive) {
+        int m = g_RecAudioMode; g_RecAudioMode = (m == 3) ? 1 : (m == 1) ? 2 : (m == 2) ? 0 : 3;
+        std::lock_guard<std::mutex> lk(g_RecMtx); g_RecAudioNote.clear();
+    }
+}
 
 LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch(msg) {
@@ -840,7 +1067,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 StretchDIBits(g_BackDC,g_DestX,g_DestY,g_DestW,g_DestH,0,0,g_DrawW,g_DrawH,g_DrawingFrame.data(),&bmi,DIB_RGB_COLORS,SRCCOPY);
             }
         } else { g_DestX = 0; g_DestY = 0; g_DestW = 0; g_DestH = 0; SetTextColor(g_BackDC, CLR_SUBTEXT); SetBkMode(g_BackDC, TRANSPARENT); RECT tr={0,0,vw,g_WinH}; DrawTextA(g_BackDC, g_IsConnected ? "Synchronizing..." : "Connecting...", -1, &tr, DT_CENTER|DT_VCENTER|DT_SINGLELINE); }
-        if(g_SidebarX<vw){ RECT sr={g_SidebarX,0,vw,g_WinH}; core::ui::DrawRoundedRect(g_BackDC,sr,0,CLR_CARD,CLR_BORDER,1); g_CloseBtnRect={g_SidebarX+20,80,vw-20,130}; core::ui::DrawRoundedRect(g_BackDC,g_CloseBtnRect,8,CLR_ACCENT,CLR_BORDER,1); DrawTextA(g_BackDC,"Disconnect",-1,&g_CloseBtnRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE); g_FullscreenBtnRect={g_SidebarX+20,150,vw-20,200}; core::ui::DrawRoundedRect(g_BackDC,g_FullscreenBtnRect,8,CLR_BG,CLR_BORDER,1); DrawTextA(g_BackDC,g_IsFullscreen?"Exit Fullscreen":"Fullscreen",-1,&g_FullscreenBtnRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE); RECT cr={g_SidebarX+20,220,vw-20,270}; core::ui::DrawRoundedRect(g_BackDC,cr,8,g_ClipboardSyncEnabled?RGB(50,180,50):CLR_BG,CLR_BORDER,1); DrawTextA(g_BackDC,g_ClipboardSyncEnabled?"Sync Clipboard: ON":"Sync Clipboard: OFF",-1,&cr,DT_CENTER|DT_VCENTER|DT_SINGLELINE); }
+        if(g_SidebarX<vw){ RECT sr={g_SidebarX,0,vw,g_WinH}; core::ui::DrawRoundedRect(g_BackDC,sr,0,CLR_CARD,CLR_BORDER,1); g_CloseBtnRect={g_SidebarX+20,80,vw-20,130}; core::ui::DrawRoundedRect(g_BackDC,g_CloseBtnRect,8,CLR_ACCENT,CLR_BORDER,1); DrawTextA(g_BackDC,"Disconnect",-1,&g_CloseBtnRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE); g_FullscreenBtnRect={g_SidebarX+20,150,vw-20,200}; core::ui::DrawRoundedRect(g_BackDC,g_FullscreenBtnRect,8,CLR_BG,CLR_BORDER,1); DrawTextA(g_BackDC,g_IsFullscreen?"Exit Fullscreen":"Fullscreen",-1,&g_FullscreenBtnRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE); RECT cr={g_SidebarX+20,220,vw-20,270}; core::ui::DrawRoundedRect(g_BackDC,cr,8,g_ClipboardSyncEnabled?RGB(50,180,50):CLR_BG,CLR_BORDER,1); DrawTextA(g_BackDC,g_ClipboardSyncEnabled?"Sync Clipboard: ON":"Sync Clipboard: OFF",-1,&cr,DT_CENTER|DT_VCENTER|DT_SINGLELINE); DrawRecordingPanel(); }
         g_TabRect={g_SidebarX-30,g_WinH/2-40,g_SidebarX,g_WinH/2+40}; core::ui::DrawRoundedRect(g_BackDC,g_TabRect,8,CLR_CARD,CLR_BORDER,1); SetTextColor(g_BackDC,CLR_SUBTEXT); DrawTextA(g_BackDC,g_SidebarOpen?">":"<",-1,&g_TabRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         if (g_EnableAiPanel) {
             RECT splitRect = {vw, 0, vw + kSplitterWidth, g_WinH};
@@ -981,6 +1208,8 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_ClipboardSyncEnabled = !g_ClipboardSyncEnabled;
                     InvalidateRect(hWnd, 0, FALSE);
                 }
+                HandleRecordingClick(hWnd, pt);
+                InvalidateRect(hWnd, 0, FALSE);
             }
             return 0;
         }
@@ -1121,6 +1350,8 @@ static void RunClientMode(HINSTANCE hInst) {
         g_AiPanelWidth = MulDiv(440, static_cast<int>(winDpi), 96);
     }
     AddClipboardFormatListener(hWnd); SetTimer(hWnd,4,33,0);
+    g_RecQuit = false;
+    g_RecThread = std::thread(RecordingLoop);
     g_Client.SetMessageCallback([hWnd](gupt::shared::MessageType t,const std::vector<uint8_t>& p){
         if(t==gupt::shared::MessageType::ConnectResponse && p.size() == sizeof(gupt::shared::ConnectResponse) && p[0] <= 1){
             auto res = reinterpret_cast<const gupt::shared::ConnectResponse*>(p.data());
@@ -1177,6 +1408,9 @@ static void RunClientMode(HINSTANCE hInst) {
     }
 
     SetTimer(hWnd,2,100,0); MSG m; while(GetMessage(&m,0,0,0)){TranslateMessage(&m);DispatchMessage(&m);}
+    g_RecQuit = true;
+    g_RecEnabled = false;
+    if (g_RecThread.joinable()) g_RecThread.join();
     if (g_hKbdHook) { UnhookWindowsHookEx(g_hKbdHook); g_hKbdHook = NULL; }
     if (g_AiChildHwnd && IsWindow(g_AiChildHwnd)) {
         PostMessageW(g_AiChildHwnd, WM_CLOSE, 0, 0);

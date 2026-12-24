@@ -55,6 +55,11 @@ add_executable(Gupt WIN32
     Core/Network/TcpNetwork.cpp
     Core/Network/SignalingHttpClient.h
     Core/Network/SignalingHttpClient.cpp
+    Core/Recording/RecordingProtocol.h
+    Core/Recording/ScreenRecorder.h
+    Core/Recording/ScreenRecorder.cpp
+    Core/Recording/AudioCapture.h
+    Core/Recording/AudioCapture.cpp
     resources.rc
 )
 # Native networking adapters from jatin_dev; not enabled by default at runtime.
@@ -65,7 +70,7 @@ add_library(GuptNativeNetworking STATIC
 )
 target_link_libraries(GuptNativeNetworking PUBLIC gupt::common ws2_32 bcrypt iphlpapi)
 target_include_directories(Gupt PRIVATE ${CORE_INCLUDES})
-target_link_libraries(Gupt PRIVATE GuptNativeNetworking gupt::common ${WINDOWS_LIBS})
+target_link_libraries(Gupt PRIVATE GuptNativeNetworking gupt::common ${WINDOWS_LIBS} mfplat mfreadwrite mfuuid shell32)
 set_property(TARGET Gupt PROPERTY FOLDER "Applications")
 
 # ════════════════════════════════════════════════════════

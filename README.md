@@ -277,3 +277,14 @@ The unified launcher is a composition root rather than the owner of every platfo
 `Launcher/main.cpp` still contains host/client session composition and the viewer's Win32 message handling. The next safe extraction is to move host and client session lifecycles behind dedicated controllers while keeping the UI message handlers thin. This is intentionally incremental because the controller currently coordinates consent, capture, clipboard, frame queues, relay and backend lifecycle.
 
 The frame decoder has a dedicated CTest target for short, oversized and malformed frame packets. Windows CI builds and runs this target alongside the existing IPC and relay suites.
+
+
+## Session recording (client)
+
+Open the sidebar and switch **Recording** ON. While connected and the remote screen is live, the client records it automatically (H.264 MP4, 15 fps) and stops on disconnect, switching OFF, or closing the app.
+
+Files are saved to `Downloads/Gupt/YYYY-MM-DD HH-MM-SS.mp4` (with a Videos or temporary-folder fallback).
+
+Audio is captured on the client PC and stored as an AAC track in the same file. The **Audio** button cycles through *Mic + System*, *Mic only*, *System only* and *Off* (locked while recording). *System* means audio playing on the client PC. Use headphones to avoid recording the call twice.
+
+If a source is unavailable, such as a microphone blocked in Windows privacy settings, a note appears and recording continues where possible. While recording, the host displays a small red indicator.

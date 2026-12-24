@@ -1,0 +1,148 @@
+name: Gupt automatic version and draft release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      create_draft:
+        description: "Create version tag and draft release (false = build/test only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gupt-main-release
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Configure and build Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build-release -G "Visual Studio 18 2026" -A x64
+          cmake --build build-release --target Gupt --config Release
+          if (!(Test-Path 'build-release/Release/Gupt.exe' -PathType Leaf)) {
+            throw 'Gupt.exe was not produced at the expected path'
+          }
+
+      - name: Run available CTest tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir build-release -C Release --output-on-failure
+          # No registered tests does not establish application stability.
+          # Manual two-PC QA is required before publishing.
+
+      - name: Prepare executable and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          Copy-Item build-release/Release/Gupt.exe release-assets/Gupt.exe
+          $hash = (Get-FileHash release-assets/Gupt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path release-assets/SHA256SUMS.txt -Value "$hash  Gupt.exe" -Encoding ascii
+          Set-Content -Path release-assets/BUILD-COMMIT.txt -Value $env:GITHUB_SHA -Encoding ascii
+          # If the application needs extra DLLs/config files, add them here
+          # or package them together before enabling production distribution.
+
+      - name: Retain build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gupt-windows-x64-${{ github.sha }}
+          path: release-assets/
+          if-no-files-found: error
+
+  draft-release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.create_draft == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout source history and tags
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Retrieve the tested build
+        uses: actions/download-artifact@v4
+        with:
+          name: gupt-windows-x64-${{ github.sha }}
+          path: release-assets
+
+      - name: Verify artifact and create next draft release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((Get-Content release-assets/BUILD-COMMIT.txt -Raw).Trim() -ne $env:SOURCE_SHA) {
+            throw 'Artifact commit mismatch'
+          }
+          $expected = ((Get-Content release-assets/SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
+          $actual = (Get-FileHash release-assets/Gupt.exe -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw 'Artifact checksum mismatch' }
+
+          git fetch origin --tags
+          $tags = @(git tag --list | Where-Object { $_ -cmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' })
+          $latest = $tags | Sort-Object { [version]($_.Substring(1)) } -Descending | Select-Object -First 1
+          if (!$latest) { throw 'No baseline version tag exists; create a tested baseline first' }
+
+          # Never silently overwrite an existing tag or publish older history.
+          $atCommit = @(git tag --points-at $env:SOURCE_SHA | Where-Object { $_ -cmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' })
+          if ($atCommit.Count -gt 0) {
+            Write-Host "Commit already tagged: $($atCommit -join ', '). No changes made."
+            Write-Host 'If a prior run left a tag without a complete draft, create or repair the draft manually from its verified artifact.'
+            exit 0
+          }
+          $ancestors = @(git tag --merged $env:SOURCE_SHA)
+          if ($latest -notin $ancestors) {
+            throw "Latest version $latest is not an ancestor of this commit. Review release ordering before retrying."
+          }
+
+          # Conventional Commit titles/bodies since previous tag.
+          # Use feat: for minor, feat!: or BREAKING CHANGE: for major.
+          # Other changes, including non-conventional messages, default to patch.
+          $messages = (git log "$latest..${env:SOURCE_SHA}" --format=%B) -join "`n"
+          $v = [version]($latest.Substring(1))
+          if ($messages -match '(?im)^\s*[a-z]+(?:\([^\r\n)]*\))?!:|^\s*BREAKING[ -]CHANGE\s*:') {
+            $next = "v$($v.Major + 1).0.0"
+          } elseif ($messages -match '(?im)^\s*feat(?:\([^\r\n)]*\))?:') {
+            $next = "v$($v.Major).$($v.Minor + 1).0"
+          } else {
+            $next = "v$($v.Major).$($v.Minor).$($v.Build + 1)"
+          }
+
+          # Explicit commit and non-forced push; a conflicting tag fails safely.
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a $next $env:SOURCE_SHA -m "Gupt $next"
+          git push origin "refs/tags/$next"
+
+          # Draft only: human QA/publish is the production approval gate.
+          gh release create $next release-assets/Gupt.exe release-assets/SHA256SUMS.txt release-assets/BUILD-COMMIT.txt --verify-tag --draft --title "Gupt $next" --generate-notes
+          "Prepared draft **$next** for commit $env:SOURCE_SHA. Verify dependencies and two-PC QA before publishing." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
