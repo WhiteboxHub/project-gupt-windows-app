@@ -1,14 +1,14 @@
-name: Gupt automatic version and draft release
+name: Gupt automatic version and release
 
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
-      create_draft:
-        description: "Create version tag and draft release (false = build/test only)"
+      publish_release:
+        description: "Create version tag and publish release (false = build/test only)"
         type: boolean
         default: false
 
@@ -16,13 +16,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: gupt-main-release
+  group: gupt-release-${{ github.ref }}
   cancel-in-progress: false
   queue: max
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     steps:
@@ -49,8 +49,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           ctest --test-dir build-release -C Release --output-on-failure
-          # No registered tests does not establish application stability.
-          # Manual two-PC QA is required before publishing.
+          $registered = ctest --test-dir build-release -C Release --show-only=json-v1 | ConvertFrom-Json
+          if (!$registered.tests -or @($registered.tests).Count -eq 0) {
+            Write-Host '::warning::No CTest tests are registered on this source commit. Complete two-PC QA before merging.'
+            'No automated CTest tests are registered. Manual two-PC QA is required before merging.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
 
       - name: Prepare executable and checksum
         shell: pwsh
@@ -58,6 +61,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path release-assets | Out-Null
           Copy-Item build-release/Release/Gupt.exe release-assets/Gupt.exe
+          if ((Get-Item release-assets/Gupt.exe).Length -le 0) { throw 'Gupt.exe is empty' }
           $hash = (Get-FileHash release-assets/Gupt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Path release-assets/SHA256SUMS.txt -Value "$hash  Gupt.exe" -Encoding ascii
           Set-Content -Path release-assets/BUILD-COMMIT.txt -Value $env:GITHUB_SHA -Encoding ascii
@@ -71,9 +75,9 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
-  draft-release:
+  publish-release:
     needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.create_draft == true)
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish_release == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -95,7 +99,7 @@ jobs:
           name: gupt-windows-x64-${{ github.sha }}
           path: release-assets
 
-      - name: Verify artifact and create next draft release
+      - name: Verify artifact and publish next release
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -116,7 +120,13 @@ jobs:
           $atCommit = @(git tag --points-at $env:SOURCE_SHA | Where-Object { $_ -cmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' })
           if ($atCommit.Count -gt 0) {
             Write-Host "Commit already tagged: $($atCommit -join ', '). No changes made."
-            Write-Host 'If a prior run left a tag without a complete draft, create or repair the draft manually from its verified artifact.'
+            if ($atCommit.Count -ne 1) { throw 'Multiple version tags point to this commit; review release history.' }
+            $existingTag = $atCommit[0]
+            $existing = gh release view $existingTag --json isDraft | ConvertFrom-Json
+            if ($existing.isDraft) {
+              throw 'An existing draft requires manual review; it will not be auto-published by this workflow.'
+            }
+            Write-Host 'The version is already published. No changes made.'
             exit 0
           }
           $ancestors = @(git tag --merged $env:SOURCE_SHA)
@@ -143,6 +153,19 @@ jobs:
           git tag -a $next $env:SOURCE_SHA -m "Gupt $next"
           git push origin "refs/tags/$next"
 
-          # Draft only: human QA/publish is the production approval gate.
+          # Stage the release privately until every asset is uploaded and verified.
+          # Never auto-publish a draft left by a prior run.
           gh release create $next release-assets/Gupt.exe release-assets/SHA256SUMS.txt release-assets/BUILD-COMMIT.txt --verify-tag --draft --title "Gupt $next" --generate-notes
-          "Prepared draft **$next** for commit $env:SOURCE_SHA. Verify dependencies and two-PC QA before publishing." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          $draft = gh release view $next --json isDraft,assets | ConvertFrom-Json
+          if (!$draft.isDraft) { throw 'Expected a staging draft before publication' }
+          foreach ($name in @('Gupt.exe', 'SHA256SUMS.txt', 'BUILD-COMMIT.txt')) {
+            $asset = @($draft.assets | Where-Object { $_.name -eq $name })
+            if ($asset.Count -ne 1 -or $asset[0].size -ne (Get-Item "release-assets/$name").Length) {
+              throw "Missing or incomplete release asset: $name"
+            }
+          }
+          # Publish automatically only after all checks pass.
+          gh release edit $next --draft=false --latest
+          $published = gh release view $next --json isDraft | ConvertFrom-Json
+          if ($published.isDraft) { throw 'Release is still a draft' }
+          "Published **$next** as Latest for commit $env:SOURCE_SHA." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
