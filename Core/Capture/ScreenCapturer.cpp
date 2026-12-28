@@ -38,6 +38,7 @@ void ScreenCapturer::Reset() {
     m_Device.Reset();
     m_Width = 0;
     m_Height = 0;
+    m_DesktopBounds = { 0, 0, 0, 0 };
     m_LastDirtyBounds = { 0, 0, 0, 0 };
     m_HasLastDirtyBounds = false;
 }
@@ -50,10 +51,25 @@ bool ScreenCapturer::Initialize() {
     ComPtr<IDXGIDevice> dxgiDevice; if (FAILED(m_Device.As(&dxgiDevice))) return false;
     ComPtr<IDXGIAdapter> adapter; if (FAILED(dxgiDevice->GetParent(IID_PPV_ARGS(&adapter)))) return false;
     ComPtr<IDXGIOutput> output; if (FAILED(adapter->EnumOutputs(0, &output))) return false;
+    DXGI_OUTPUT_DESC outputDesc{};
+    if (FAILED(output->GetDesc(&outputDesc)) || !outputDesc.AttachedToDesktop) return false;
+    const RECT desktopBounds = outputDesc.DesktopCoordinates;
+    if (desktopBounds.right <= desktopBounds.left || desktopBounds.bottom <= desktopBounds.top) return false;
+
     ComPtr<IDXGIOutput1> output1; if (FAILED(output.As(&output1))) return false;
     if (FAILED(output1->DuplicateOutput(m_Device.Get(), &m_DeskDupl))) return false;
     DXGI_OUTDUPL_DESC desc; m_DeskDupl->GetDesc(&desc);
     m_Width = desc.ModeDesc.Width; m_Height = desc.ModeDesc.Height;
+    m_DesktopBounds = desktopBounds;
+    return true;
+}
+
+bool ScreenCapturer::GetDesktopBounds(RECT& outBounds) const {
+    if (m_DesktopBounds.right <= m_DesktopBounds.left ||
+        m_DesktopBounds.bottom <= m_DesktopBounds.top) {
+        return false;
+    }
+    outBounds = m_DesktopBounds;
     return true;
 }
 
