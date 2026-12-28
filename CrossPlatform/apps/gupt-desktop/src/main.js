@@ -25,7 +25,7 @@ import {
   isV2ServerVersion,
 } from "./protocol.js";
 
-const DEFAULT_SIGNALING_HOST = "gupt-signal-server-560359652969.us-central1.run.app";
+const DEFAULT_SIGNALING_HOST = "gupt-signal-server-v2-t2qsmk4yka-uc.a.run.app";
 const urlParams = new URLSearchParams(window.location.search);
 const envSignalingUrl = (typeof import.meta !== "undefined" && import.meta.env?.VITE_GUPT_SIGNALING_URL) || "";
 let envSignalingHost = "";
@@ -882,14 +882,14 @@ async function detectClientRelayMode() {
     const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
     const res = await fetch(`${HTTP_BASE}/health`, controller ? { signal: controller.signal } : undefined);
     if (timer) clearTimeout(timer);
-    if (!res.ok) return "legacy";
+    if (!res.ok) return "v2";
     const data = await res.json();
-    const detected = isV2ServerVersion(data?.version) ? "v2" : "legacy";
+    const detected = (data?.relay === "/relay-v2" || isV2ServerVersion(data?.version)) ? "v2" : "legacy";
     diagLog("INFO", "Relay-WS", `Detected signaling server version=${data?.version || "unknown"} -> relayMode=${detected}`);
     return detected;
   } catch (err) {
-    diagLog("WARN", "Relay-WS", `Health probe failed, defaulting to legacy /relay: ${err?.message || err}`);
-    return "legacy";
+    diagLog("WARN", "Relay-WS", `Health probe failed, defaulting to /relay-v2: ${err?.message || err}`);
+    return "v2";
   }
 }
 
