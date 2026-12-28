@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include <cstdio>
+#include <cwchar>
 
 namespace gupt {
 namespace core {
@@ -49,48 +50,80 @@ std::string HrText(const char* what, HRESULT hr) {
 
 void CaptureThread(Source* s, bool loopback) {
     const char* name = loopback ? "System audio" : "Microphone";
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-
-    IMMDeviceEnumerator* en = nullptr; IMMDevice* dev = nullptr;
-    IAudioClient* ac = nullptr; IAudioCaptureClient* cc = nullptr;
-
-    HRESULT hr = CoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL, kIidIMMDeviceEnumerator, reinterpret_cast<void**>(&en));
-    if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev);
-    if (SUCCEEDED(hr)) hr = dev->Activate(kIidIAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
-    if (SUCCEEDED(hr)) {
-        WAVEFORMATEX f = {};
-        f.wFormatTag = WAVE_FORMAT_PCM; f.nChannels = 2; f.nSamplesPerSec = AudioCapture::kSampleRate;
-        f.wBitsPerSample = 16; f.nBlockAlign = 4; f.nAvgBytesPerSec = AudioCapture::kSampleRate * 4;
-        DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | (loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0);
-        hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000 /*200 ms*/, 0, &f, nullptr);
+    const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(com)) {
+        { std::lock_guard<std::mutex> lk(s->m); s->err = HrText(name, com); }
+        s->state = -1; return;
     }
-    if (SUCCEEDED(hr)) hr = ac->GetService(kIidIAudioCaptureClient, reinterpret_cast<void**>(&cc));
-    if (SUCCEEDED(hr)) hr = ac->Start();
-
-    if (FAILED(hr)) {
-        s->err = HrText(name, hr);
-        s->state = -1;
-    } else {
-        s->state = 1;
-        while (s->run) {
-            Sleep(10);
-            UINT32 packet = 0;
-            while (SUCCEEDED(cc->GetNextPacketSize(&packet)) && packet > 0) {
-                BYTE* data = nullptr; UINT32 frames = 0; DWORD fl = 0;
-                if (FAILED(cc->GetBuffer(&data, &frames, &fl, nullptr, nullptr))) break;
-                {
-                    std::lock_guard<std::mutex> lk(s->m);
-                    if (fl & AUDCLNT_BUFFERFLAGS_SILENT) s->q.insert(s->q.end(), static_cast<size_t>(frames) * 2, 0);
-                    else { const int16_t* p = reinterpret_cast<const int16_t*>(data); s->q.insert(s->q.end(), p, p + static_cast<size_t>(frames) * 2); }
-                    if (s->q.size() > kMaxQueued) s->q.erase(s->q.begin(), s->q.begin() + (s->q.size() - kTrimTarget));
-                }
-                cc->ReleaseBuffer(frames);
-            }
+    // Multimedia is the playback route used by most applications; capture uses
+    // the console default. Reopen on device changes or WASAPI invalidation.
+    const EDataFlow flow = loopback ? eRender : eCapture;
+    const ERole role = loopback ? eMultimedia : eConsole;
+    while (s->run) {
+        IMMDeviceEnumerator* en = nullptr; IMMDevice* dev = nullptr;
+        IAudioClient* ac = nullptr; IAudioCaptureClient* cc = nullptr;
+        LPWSTR activeId = nullptr;
+        HRESULT hr = CoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL, kIidIMMDeviceEnumerator, reinterpret_cast<void**>(&en));
+        if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(flow, role, &dev);
+        if (SUCCEEDED(hr)) hr = dev->GetId(&activeId);
+        if (SUCCEEDED(hr)) hr = dev->Activate(kIidIAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
+        if (SUCCEEDED(hr)) {
+            WAVEFORMATEX f = {};
+            f.wFormatTag = WAVE_FORMAT_PCM; f.nChannels = 2; f.nSamplesPerSec = AudioCapture::kSampleRate;
+            f.wBitsPerSample = 16; f.nBlockAlign = 4; f.nAvgBytesPerSec = AudioCapture::kSampleRate * 4;
+            DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | (loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0);
+            hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, &f, nullptr);
         }
-        ac->Stop();
-    }
+        if (SUCCEEDED(hr)) hr = ac->GetService(kIidIAudioCaptureClient, reinterpret_cast<void**>(&cc));
+        if (SUCCEEDED(hr)) hr = ac->Start();
 
-    Rel(cc); Rel(ac); Rel(dev); Rel(en);
+        if (FAILED(hr)) {
+            { std::lock_guard<std::mutex> lk(s->m); s->err = HrText(name, hr); s->q.clear(); }
+            s->state = -1;
+        } else {
+            { std::lock_guard<std::mutex> lk(s->m); s->err.clear(); s->q.clear(); }
+            s->state = 1;
+            uint64_t nextCheck = GetTickCount64() + 750;
+            while (s->run) {
+                Sleep(10);
+                if (GetTickCount64() >= nextCheck) {
+                    nextCheck = GetTickCount64() + 750;
+                    IMMDevice* latest = nullptr; LPWSTR latestId = nullptr;
+                    HRESULT check = en->GetDefaultAudioEndpoint(flow, role, &latest);
+                    if (SUCCEEDED(check)) check = latest->GetId(&latestId);
+                    bool changed = FAILED(check) || !latestId || !activeId || wcscmp(latestId, activeId) != 0;
+                    if (latestId) CoTaskMemFree(latestId);
+                    Rel(latest);
+                    if (changed) break;
+                }
+                UINT32 packet = 0;
+                bool failed = false;
+                while (s->run) {
+                    hr = cc->GetNextPacketSize(&packet);
+                    if (FAILED(hr)) { failed = true; break; }
+                    if (!packet) break;
+                    BYTE* data = nullptr; UINT32 frames = 0; DWORD fl = 0;
+                    hr = cc->GetBuffer(&data, &frames, &fl, nullptr, nullptr);
+                    if (FAILED(hr)) { failed = true; break; }
+                    {
+                        std::lock_guard<std::mutex> lk(s->m);
+                        if ((fl & AUDCLNT_BUFFERFLAGS_SILENT) || !data) s->q.insert(s->q.end(), static_cast<size_t>(frames) * 2, 0);
+                        else { const int16_t* p = reinterpret_cast<const int16_t*>(data); s->q.insert(s->q.end(), p, p + static_cast<size_t>(frames) * 2); }
+                        if (s->q.size() > kMaxQueued) s->q.erase(s->q.begin(), s->q.begin() + (s->q.size() - kTrimTarget));
+                    }
+                    if (FAILED(cc->ReleaseBuffer(frames))) { failed = true; break; }
+                }
+                if (failed) break;
+            }
+            ac->Stop();
+            { std::lock_guard<std::mutex> lk(s->m); s->q.clear(); }
+            s->state = -1;
+        }
+        if (activeId) CoTaskMemFree(activeId);
+        Rel(cc); Rel(ac); Rel(dev); Rel(en);
+        // Interruptible retry: no audio is captured until an endpoint opens.
+        for (int i = 0; i < 25 && s->run; ++i) Sleep(20);
+    }
     CoUninitialize();
 }
 
@@ -123,8 +156,10 @@ bool AudioCapture::Start(bool microphone, bool systemAudio) {
     }
 
     bool micOk = microphone && d.mic.state == 1, sysOk = systemAudio && d.sys.state == 1;
-    if (microphone && !micOk)  { d.notes += d.mic.state == 0 ? "Microphone timed out. " : d.mic.err + ". "; d.mic.run = false; if (d.mic.th.joinable()) d.mic.th.join(); d.micUsed = false; }
-    if (systemAudio && !sysOk) { d.notes += d.sys.state == 0 ? "System audio timed out. " : d.sys.err + ". "; d.sys.run = false; if (d.sys.th.joinable()) d.sys.th.join(); d.sysUsed = false; }
+    // Keep requested but temporarily unavailable sources retrying; a false
+    // result means neither source has opened yet, not that the workers stopped.
+    if (microphone && !micOk) { std::lock_guard<std::mutex> lk(d.mic.m); d.notes += d.mic.err.empty() ? "Microphone unavailable; retrying. " : d.mic.err + "; retrying. "; }
+    if (systemAudio && !sysOk) { std::lock_guard<std::mutex> lk(d.sys.m); d.notes += d.sys.err.empty() ? "System audio unavailable; retrying. " : d.sys.err + "; retrying. "; }
     return micOk || sysOk;
 }
 
