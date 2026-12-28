@@ -28,7 +28,8 @@ enum class MessageType : uint8_t {
     MonitorInfo = 18,    // Host reporting active monitor index and total display count
     WebRtcOffer = 19,    // WebRTC SDP Offer (cross-platform signaling)
     WebRtcAnswer = 20,   // WebRTC SDP Answer (cross-platform signaling)
-    WebRtcCandidate = 21 // WebRTC ICE Candidate (cross-platform signaling)
+    WebRtcCandidate = 21,// WebRTC ICE Candidate (cross-platform signaling)
+    RecordingState = 22  // Client -> Host: client is (not) recording the session
 };
 
 #pragma pack(push, 1) // Ensure no padding for raw struct serialization
@@ -73,6 +74,11 @@ struct MouseEvent {
 struct KeyboardEvent {
     uint16_t virtualKey;
     bool isDown;
+};
+
+// Notice only: lets the host show a "being recorded" red dot indicator. Re-sent periodically while recording.
+struct RecordingNotice {
+    bool recording;
 };
 
 struct AudioDataHeader {
@@ -345,7 +351,7 @@ DeserializeMessages(const std::vector<uint8_t>& data) {
     while (offset + sizeof(MessageHeader) <= data.size()) {
         const MessageHeader* hdr = reinterpret_cast<const MessageHeader*>(data.data() + offset);
         uint8_t t = static_cast<uint8_t>(hdr->type);
-        if (t < 1 || t > 21) {
+        if (t < 1 || t > 22) {
             offset++;
             continue;
         }

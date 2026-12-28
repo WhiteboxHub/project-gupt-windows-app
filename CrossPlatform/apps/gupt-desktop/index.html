@@ -55,16 +55,67 @@
 
       <!-- Viewer UI -->
       <section id="viewer" hidden>
-        <canvas id="screen"></canvas>
+        <div id="viewerStage" class="viewer-stage">
+          <canvas id="screen"></canvas>
 
-        <!-- Freeze / Disconnect Alert Banner -->
-        <div id="freezeBanner" class="freeze-banner" hidden>
-          <div class="freeze-content">
-            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            <span id="freezeBannerText">Connection stalled — waiting for host stream...</span>
-            <button id="bannerReconnectBtn" class="banner-action-btn">Reconnect Now</button>
+          <!-- Freeze / Disconnect Alert Banner -->
+          <div id="freezeBanner" class="freeze-banner" hidden>
+            <div class="freeze-content">
+              <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <span id="freezeBannerText">Connection stalled — waiting for host stream...</span>
+              <button id="bannerReconnectBtn" class="banner-action-btn">Reconnect Now</button>
+            </div>
+          </div>
+
+          <div id="recBadge" class="rec-badge" hidden>
+            <span class="rec-dot"></span>
+            <span id="recBadgeText">REC 00:00</span>
           </div>
         </div>
+
+        <!-- Optional AI Assistant Split-Pane (shown only when enabled) -->
+        <div id="aiSplitter" class="ai-splitter" hidden title="Drag to resize AI Assistant panel">
+          <button id="aiPanelToggle" class="ai-panel-toggle" type="button" title="Toggle AI Assistant">&rsaquo;</button>
+          <div class="ai-splitter-grip"></div>
+        </div>
+
+        <aside id="aiPanel" class="ai-panel" hidden>
+          <div class="ai-panel-header">
+            <div class="ai-panel-title">
+              <span class="ai-badge">AI</span>
+              <h3>Assistant</h3>
+            </div>
+            <div class="ai-backend-pill" id="aiBackendStatus" title="AI backend status">
+              <span class="ai-status-dot" id="aiStatusDot"></span>
+              <span id="aiStatusText">Stopped</span>
+            </div>
+          </div>
+
+          <div class="ai-toolbar">
+            <button id="aiCaptureBtn" class="ai-tool-btn" type="button" title="Capture current remote screen snapshot">Capture Screen</button>
+            <button id="aiRetryBackendBtn" class="ai-tool-btn" type="button" title="Start or retry AI backend">Reconnect</button>
+            <button id="aiClearBtn" class="ai-tool-btn ghost" type="button" title="Clear conversation">Clear</button>
+          </div>
+
+          <div id="aiSnapshotBar" class="ai-snapshot-bar" hidden>
+            <img id="aiSnapshotPreview" alt="Captured remote screen" />
+            <div class="ai-snapshot-meta">
+              <span id="aiSnapshotLabel">Snapshot ready</span>
+              <button id="aiSnapshotRemove" type="button" title="Remove attached snapshot">&times;</button>
+            </div>
+          </div>
+
+          <div id="aiMessages" class="ai-messages">
+            <div class="ai-msg system">
+              AI Assistant panel is ready. Capture a remote screen snapshot or ask a question below.
+            </div>
+          </div>
+
+          <form id="aiComposerForm" class="ai-composer">
+            <textarea id="aiPromptInput" rows="2" placeholder="Ask the AI Assistant... (Enter to send, Shift+Enter for newline)"></textarea>
+            <button id="aiSendBtn" class="ai-send-btn" type="submit">Send</button>
+          </form>
+        </aside>
         
         <!-- Premium Sidebar -->
         <aside id="sidebar" class="glass-sidebar">
@@ -119,6 +170,23 @@
             <label class="checkbox-row" for="clipboardSyncToggle">
               <input id="clipboardSyncToggle" type="checkbox" checked />
               <span>Clipboard Sync</span>
+            </label>
+
+            <div class="control-group rec-controls">
+              <label>Session Recording (MP4)</label>
+              <button id="recordingToggleBtn" class="sidebar-btn rec-btn" type="button" title="Toggle remote screen & audio recording">
+                <span class="rec-btn-dot"></span>
+                <span id="recordingToggleText">Recording: OFF</span>
+              </button>
+              <button id="recAudioModeBtn" class="sidebar-btn rec-audio-btn" type="button" title="Cycle recording audio source (locked while recording)">
+                <span id="recAudioModeText">Audio: Mic + System</span>
+              </button>
+              <p id="recStatusNote" class="rec-status-note" hidden></p>
+            </div>
+
+            <label class="checkbox-row" for="remoteAudioToggle" title="Enable optional remote audio streaming (AudioData: 12)">
+              <input id="remoteAudioToggle" type="checkbox" />
+              <span>Remote Audio</span>
             </label>
             
             <div class="spacer"></div>

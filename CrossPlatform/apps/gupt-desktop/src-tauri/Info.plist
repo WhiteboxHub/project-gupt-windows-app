@@ -7,6 +7,6 @@
   <key>NSCameraUsageDescription</key>
   <string>Gupt requires camera access to capture the screen.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Gupt requires microphone access for screen sharing audio.</string>
+  <string>Gupt requires microphone access for session audio recording and optional remote audio sharing.</string>
 </dict>
 </plist>

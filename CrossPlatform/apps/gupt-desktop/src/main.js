@@ -18,6 +18,10 @@ import {
   decodeWebRtcSdp,
   encodeWebRtcCandidate,
   decodeWebRtcCandidate,
+  encodeRecordingState,
+  decodeRecordingState,
+  encodeAudioData,
+  decodeAudioData,
   isV2ServerVersion,
 } from "./protocol.js";
 
@@ -467,6 +471,9 @@ function setupControlDataChannel(ch, gen, localRole) {
             noteFrameAck(msg.payload);
           } else if (msg.type === MessageType.RefreshRequest) {
             forceNextFrame = true;
+          } else if (msg.type === MessageType.RecordingState) {
+            const notice = decodeRecordingState(msg.payload);
+            if (notice) setHostRecordingNotice(notice.recording);
           } else if (msg.type === MessageType.Heartbeat) {
             diagCtrlWebRtcRecv += 1;
           } else if (msg.type === MessageType.Disconnect) {
@@ -896,6 +903,7 @@ async function startClient() {
   closeRelaySocket("start-client");
   intentionalDisconnect = false;
   isSessionConnected = false;
+  setAiSessionStatus(false, "disconnected");
   relayAuthenticated = false;
   activeSessionId = session;
   reconnectAttempts = 0;
@@ -1094,6 +1102,7 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null) {
   }
 
   isSessionConnected = false;
+  setAiSessionStatus(false, "disconnected");
   relayAuthenticated = false;
 
   const pcState = webrtcPc?.connectionState || "none";
@@ -1107,6 +1116,7 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null) {
     );
     if (role === "client") {
       isSessionConnected = true;
+      setAiSessionStatus(true, currentAiTransport());
     }
   } else if (webrtcPc) {
     cleanupWebRtcPeerConnection("relay-close-nonconnected");
@@ -1226,6 +1236,7 @@ function handleClientMessage(event) {
         continue;
       }
       isSessionConnected = accepted;
+      setAiSessionStatus(accepted, accepted ? currentAiTransport() : "disconnected");
       streamStatus.textContent = accepted ? "Connected" : "Access Denied";
       if (!accepted) {
         statusEl.textContent = "Host denied connection or session is busy.";
@@ -1261,6 +1272,8 @@ function handleClientMessage(event) {
       disconnect("Host disconnected the session.");
     } else if (msg.type === MessageType.ClipboardText) {
       receiveClipboardText(msg.payload);
+    } else if (msg.type === MessageType.AudioData) {
+      handleIncomingAudioData(msg.payload);
     }
   }
 }
@@ -1303,6 +1316,7 @@ function resolveHostApproval(approved) {
     approvedClientToken = pendingClientToken;
     pendingClientToken = "";
     isSessionConnected = true;
+    setAiSessionStatus(true, currentAiTransport());
     forceNextFrame = true;
     relay?.send(encodeConnectResponse(true, "OK"));
     statusMsg.textContent = `Client connected. Streaming active.`;
@@ -1320,6 +1334,7 @@ function resolveHostApproval(approved) {
     approvedClientToken = "";
     pendingClientToken = "";
     isSessionConnected = false;
+    setAiSessionStatus(false, "disconnected");
     hostActive = false;
     setHostBackgroundMode(false);
     window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => { });
@@ -1372,6 +1387,7 @@ function handleHostPeerDisconnect() {
   approvedClientToken = "";
   pendingClientToken = "";
   isSessionConnected = false;
+  setAiSessionStatus(false, "disconnected");
   hostActive = false;
   window.__TAURI__?.core?.invoke("reset_modifiers").catch(() => { });
   cleanupWebRtcPeerConnection("host-peer-disconnect");
@@ -1463,6 +1479,9 @@ function handleHostMessage(event) {
       injectHostKeyboardPayload(msg.payload);
     } else if (msg.type === MessageType.ClipboardText) {
       receiveClipboardText(msg.payload);
+    } else if (msg.type === MessageType.RecordingState) {
+      const notice = decodeRecordingState(msg.payload);
+      if (notice) setHostRecordingNotice(notice.recording);
     }
   }
 }
@@ -1505,24 +1524,33 @@ async function renderFrame(payload) {
       }
     }
 
-    if (frame.totalWidth !== remoteWidth || frame.totalHeight !== remoteHeight) {
-      remoteWidth = frame.totalWidth;
-      remoteHeight = frame.totalHeight;
-      canvas.width = remoteWidth;
-      canvas.height = remoteHeight;
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "medium";
-      resizeCanvas();
-    }
-
     const decT0 = performance.now();
     const blob = new Blob([frame.jpeg], { type: "image/jpeg" });
     const bitmap = await createImageBitmap(blob);
     const decMs = performance.now() - decT0;
     diagTotalDecodeMs += decMs;
 
+    if (viewer.hidden || !isSessionConnected) {
+      bitmap.close();
+      return;
+    }
+
     const rendT0 = performance.now();
-    // Blit frame directly onto native resolution canvas with zero intermediate copies or subpixel rounding
+    // Resize ONLY after decoding so canvas.width/height reset and drawImage happen
+    // in the same synchronous turn — prevents blank/black flash frames on ABR shifts.
+    if (frame.totalWidth !== remoteWidth || frame.totalHeight !== remoteHeight) {
+      const prevRes = remoteWidth && remoteHeight ? `${remoteWidth}x${remoteHeight}` : "none";
+      remoteWidth = frame.totalWidth;
+      remoteHeight = frame.totalHeight;
+      canvas.width = remoteWidth;
+      canvas.height = remoteHeight;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      resizeCanvas();
+      diagLog("INFO", "VIDEO", `Remote frame resolution changed: ${prevRes} -> ${remoteWidth}x${remoteHeight}`);
+    }
+
+    // Blit frame directly onto canvas in one synchronous step with zero blank gap
     ctx.drawImage(
       bitmap,
       frame.targetX,
@@ -1533,6 +1561,12 @@ async function renderFrame(payload) {
     bitmap.close();
     diagTotalRenderMs += performance.now() - rendT0;
     diagRenderedFrames += 1;
+    if (aiPanelEnabled || recEnabled || recActive) {
+      maybePushAiFrameSnapshot(frame.jpeg, frame.totalWidth, frame.totalHeight);
+    }
+    if (recEnabled && !recActive) {
+      maybeStartSessionRecording();
+    }
   } catch (err) {
     console.error("RENDER ERROR:", err);
     throw err;
@@ -1577,6 +1611,7 @@ function sendControlPacket(kind, bytes) {
 
 let lastMouseTime = 0;
 canvas.addEventListener("mousemove", (event) => {
+  if (aiSplitterDragging || isAiPanelFocused()) return;
   const now = performance.now();
   const minMouseMs = webrtcControlDc?.readyState === "open" ? 8 : 16;
   if (now - lastMouseTime < minMouseMs) return;
@@ -1586,14 +1621,14 @@ canvas.addEventListener("mousemove", (event) => {
 });
 
 window.addEventListener("contextmenu", (event) => {
-  if (!viewer.hidden) {
+  if (!viewer.hidden && !isTargetInsideAiPanel(event.target)) {
     event.preventDefault();
     event.stopPropagation();
   }
 }, { capture: true });
 
 document.addEventListener("contextmenu", (event) => {
-  if (!viewer.hidden) {
+  if (!viewer.hidden && !isTargetInsideAiPanel(event.target)) {
     event.preventDefault();
     event.stopPropagation();
   }
@@ -1607,9 +1642,14 @@ canvas.addEventListener("contextmenu", (event) => {
 canvas.addEventListener("mousedown", (event) => {
   event.preventDefault();
   event.stopPropagation();
+  aiPanelFocused = false;
+  if (document.activeElement && isTargetInsideAiPanel(document.activeElement)) {
+    document.activeElement.blur?.();
+  }
   const pos = normalizedPosition(event);
   if (pos) {
     const buttonId = event.button === 2 ? 1 : (event.button === 1 ? 2 : 0);
+    pressedRemoteButtons.add(buttonId);
     sendControlPacket("mouse", encodeMouseButton(pos.x, pos.y, buttonId, true));
   }
 });
@@ -1620,12 +1660,14 @@ canvas.addEventListener("mouseup", (event) => {
   const pos = normalizedPosition(event);
   if (pos) {
     const buttonId = event.button === 2 ? 1 : (event.button === 1 ? 2 : 0);
+    pressedRemoteButtons.delete(buttonId);
     sendControlPacket("mouse", encodeMouseButton(pos.x, pos.y, buttonId, false));
   }
 });
 
 let lastWheelTime = 0;
 canvas.addEventListener("wheel", (event) => {
+  if (aiSplitterDragging || isAiPanelFocused()) return;
   const now = Date.now();
   if (now - lastWheelTime < 16) return;
   lastWheelTime = now;
@@ -1637,9 +1679,10 @@ canvas.addEventListener("wheel", (event) => {
 window.addEventListener("keydown", (event) => {
   if (viewer.hidden) return;
   const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || isAiPanelFocused()) return;
 
   const keycode = event.keyCode || event.which;
+  pressedRemoteKeys.add(keycode);
   sendControlPacket("keyboard", encodeKeyboard(keycode, true));
   event.preventDefault();
 });
@@ -1647,15 +1690,17 @@ window.addEventListener("keydown", (event) => {
 window.addEventListener("keyup", (event) => {
   if (viewer.hidden) return;
   const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || isAiPanelFocused()) return;
 
   const keycode = event.keyCode || event.which;
+  pressedRemoteKeys.delete(keycode);
   sendControlPacket("keyboard", encodeKeyboard(keycode, false));
   event.preventDefault();
 });
 
 window.addEventListener("blur", () => {
   if (viewer.hidden || !isSessionConnected) return;
+  releasePressedRemoteInputs();
   [16, 17, 18, 91, 93].forEach((vk) => {
     sendControlPacket("keyboard", encodeKeyboard(vk, false));
   });
@@ -1717,6 +1762,10 @@ function normalizedPosition(event) {
 function showViewer() {
   launcher.hidden = true;
   viewer.hidden = false;
+  if (aiPanelEnabled) {
+    syncAiPanelLayout();
+    setAiSessionStatus(true, currentAiTransport());
+  }
   resizeCanvas();
 }
 
@@ -1778,6 +1827,13 @@ function disconnect(reason = "") {
 
   // 5. Completely wipe canvas so previous system's screen never leaks
   clearCanvas();
+  releasePressedRemoteInputs();
+  stopSessionRecording(true);
+  setHostRecordingNotice(false);
+  stopRemoteAudio();
+  if (aiPanelEnabled) {
+    setAiSessionStatus(false, "disconnected");
+  }
 
   // 6. Close sidebar & hide freeze alerts
   if (sidebar) sidebar.classList.remove("open");
@@ -1796,6 +1852,8 @@ let currentQuality = JPEG_QUALITY;
 
 let webrtcVideoFrameId = 0;
 let abrScore = 1.0;
+let currentAbrTier = "high";
+let lastAbrTierShiftAt = 0;
 let lastAckedFrameSeq = 0;
 let smoothedRttMs = 35;
 const sentFrameTimes = new Map();
@@ -1824,24 +1882,58 @@ function noteFrameAck(payload) {
 
 function getAdaptiveProfile(usingWebRtc, txBuffered) {
   const inFlight = Math.max(0, hostFrameSeq - lastAckedFrameSeq);
-  const ceiling = usingWebRtc ? 1.0 : 0.60;
-  if (txBuffered > 96_000 || inFlight >= 5 || smoothedRttMs > 200) {
-    abrScore = Math.max(0.0, abrScore - 0.16);
-  } else if (txBuffered > 48_000 || inFlight >= 3 || smoothedRttMs > 120) {
-    abrScore = Math.max(0.0, abrScore - 0.06);
-  } else if (txBuffered < 24_000 && inFlight <= 2 && smoothedRttMs < 100) {
-    abrScore = Math.min(ceiling, abrScore + 0.05);
-  } else {
-    abrScore = Math.min(ceiling, abrScore);
+  const now = performance.now();
+
+  // Relay path stays conservative to stay within Cloud Run's 128KB video drop limit.
+  if (!usingWebRtc) {
+    if (txBuffered > 96_000 || inFlight >= 5 || smoothedRttMs > 240) {
+      abrScore = Math.max(0.0, abrScore - 0.14);
+    } else if (txBuffered > 48_000 || inFlight >= 3 || smoothedRttMs > 160) {
+      abrScore = Math.max(0.0, abrScore - 0.05);
+    } else if (txBuffered < 24_000 && inFlight <= 2 && smoothedRttMs < 130) {
+      abrScore = Math.min(0.60, abrScore + 0.04);
+    } else {
+      abrScore = Math.min(0.60, abrScore);
+    }
+    const desired = abrScore >= 0.35 ? "relay-mid" : "relay-low";
+    const dwellMs = desired === "relay-mid" ? 4000 : 2500;
+    if (desired !== currentAbrTier && now - lastAbrTierShiftAt >= dwellMs) {
+      diagLog("INFO", "ABR", `Tier ${currentAbrTier} -> ${desired} (relay, score=${abrScore.toFixed(2)}, buf=${txBuffered}, inFlight=${inFlight}, rtt=${Math.round(smoothedRttMs)}ms)`);
+      currentAbrTier = desired;
+      lastAbrTierShiftAt = now;
+    }
+    return currentAbrTier === "relay-mid"
+      ? { maxDim: 1280, quality: 0.72, intervalMs: 24 }
+      : { maxDim: 1080, quality: 0.64, intervalMs: 28 };
   }
 
-  if (abrScore >= 0.65) {
-    return { maxDim: 1440, quality: 0.76, intervalMs: 16 };
+  // P2P WebRTC path: thresholds are sized for multi-chunk crisp JPEG frames (~150-240KB)
+  // so a single sharp frame does not self-throttle the stream down to blurry 51KB JPEGs.
+  if (txBuffered > 320_000 || inFlight >= 6 || smoothedRttMs > 220) {
+    abrScore = Math.max(0.0, abrScore - 0.14);
+  } else if (txBuffered > 192_000 || inFlight >= 4 || smoothedRttMs > 140) {
+    abrScore = Math.max(0.0, abrScore - 0.05);
+  } else if (txBuffered < 128_000 && inFlight <= 3 && smoothedRttMs < 110) {
+    abrScore = Math.min(1.0, abrScore + 0.05);
   }
-  if (abrScore >= 0.30) {
-    return { maxDim: 1280, quality: 0.66, intervalMs: 20 };
+
+  const desired = abrScore >= 0.65 ? "high" : (abrScore >= 0.30 ? "mid" : "low");
+  const tierRank = { low: 0, mid: 1, high: 2 };
+  const isUpgrade = (tierRank[desired] ?? 0) > (tierRank[currentAbrTier] ?? -1);
+  const dwellMs = isUpgrade ? 4000 : 2500;
+  if (desired !== currentAbrTier && (lastAbrTierShiftAt === 0 || now - lastAbrTierShiftAt >= dwellMs || !(currentAbrTier in tierRank))) {
+    diagLog("INFO", "ABR", `Tier ${currentAbrTier} -> ${desired} (webrtc, score=${abrScore.toFixed(2)}, buf=${txBuffered}, inFlight=${inFlight}, rtt=${Math.round(smoothedRttMs)}ms)`);
+    currentAbrTier = desired;
+    lastAbrTierShiftAt = now;
   }
-  return { maxDim: 1080, quality: 0.58, intervalMs: 26 };
+
+  if (currentAbrTier === "high") {
+    return { maxDim: 1920, quality: 0.84, intervalMs: 18 };
+  }
+  if (currentAbrTier === "mid") {
+    return { maxDim: 1440, quality: 0.78, intervalMs: 20 };
+  }
+  return { maxDim: 1280, quality: 0.70, intervalMs: 24 };
 }
 
 function getWebRtcVideoChunkLimit() {
@@ -1852,7 +1944,7 @@ function getWebRtcVideoChunkLimit() {
 function canSendVideoViaWebRtc(byteLen) {
   if (!isWebRtcTransportHealthy()) return false;
   if (!webrtcVideoDc || webrtcVideoDc.readyState !== "open") return false;
-  if (webrtcVideoDc.bufferedAmount >= 192_000) return false;
+  if (webrtcVideoDc.bufferedAmount >= 384_000) return false;
   const maxPayloadPerChunk = getWebRtcVideoChunkLimit() - 5;
   return Math.ceil(byteLen / maxPayloadPerChunk) <= 255;
 }
@@ -1983,9 +2075,9 @@ async function nativeMacHostLoop() {
     }
 
     const txBuffered = videoDcOpen ? webrtcVideoDc.bufferedAmount : relay.bufferedAmount;
-    const pauseThreshold = videoDcOpen ? 192_000 : 160_000;
+    const pauseThreshold = videoDcOpen ? 384_000 : 160_000;
     if (txBuffered > pauseThreshold) {
-      abrScore = Math.max(0.0, abrScore - 0.15);
+      abrScore = Math.max(0.0, abrScore - 0.12);
       await new Promise((r) => setTimeout(r, 20));
       nextDelayMs = 0;
       continue;
@@ -2011,9 +2103,11 @@ async function nativeMacHostLoop() {
         const height = view.getUint32(4, true);
         const jpeg = new Uint8Array(ab, 8);
         if (width > 0 && height > 0 && jpeg.byteLength > 0) {
-          const pkt = encodeBrowserFrame(width, height, jpeg);
+          const nextSeq = hostFrameSeq + 1;
+          const pkt = encodeBrowserFrame(width, height, jpeg, nextSeq);
           if (sendVideoFrame(pkt)) {
-            noteSentFrame(hostFrameSeq);
+            hostFrameSeq = nextSeq;
+            noteSentFrame(nextSeq);
             forceNextFrame = false;
           }
         }
@@ -2030,6 +2124,8 @@ async function nativeMacHostLoop() {
 function startHostStreaming() {
   forceNextFrame = true;
   abrScore = 1.0;
+  currentAbrTier = "high";
+  lastAbrTierShiftAt = 0;
   lastAckedFrameSeq = hostFrameSeq;
   sentFrameTimes.clear();
   if (useNativeMacCapture) {
@@ -2073,11 +2169,12 @@ function stopHostStreaming() {
 }
 
 let hostFrameSeq = 0;
-function encodeBrowserFrame(width, height, jpeg) {
+function encodeBrowserFrame(width, height, jpeg, seq = null) {
+  const frameSeq = seq !== null ? seq : ++hostFrameSeq;
   const frameHeaderSize = 41;
   const payload = new Uint8Array(frameHeaderSize + jpeg.byteLength);
   const view = new DataView(payload.buffer);
-  view.setUint32(0, ++hostFrameSeq, true);
+  view.setUint32(0, frameSeq, true);
   view.setUint32(4, width, true);
   view.setUint32(8, height, true);
   view.setUint32(12, width, true);
@@ -2337,3 +2434,578 @@ setInterval(() => {
     `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail}`
   );
 }, 5000);
+
+// ════════════════════════════════════════════════════════
+//   Native Integrated AI Assistant Panel (Option A)
+//   Strictly gated behind backend/CLI detection so
+//   standalone Mac-to-Mac Gupt stays 100% unchanged.
+// ════════════════════════════════════════════════════════
+const aiSplitter = document.getElementById("aiSplitter");
+const aiPanelToggle = document.getElementById("aiPanelToggle");
+const aiPanel = document.getElementById("aiPanel");
+const aiStatusDot = document.getElementById("aiStatusDot");
+const aiStatusText = document.getElementById("aiStatusText");
+const aiCaptureBtn = document.getElementById("aiCaptureBtn");
+const aiRetryBackendBtn = document.getElementById("aiRetryBackendBtn");
+const aiClearBtn = document.getElementById("aiClearBtn");
+const aiSnapshotBar = document.getElementById("aiSnapshotBar");
+const aiSnapshotPreview = document.getElementById("aiSnapshotPreview");
+const aiSnapshotLabel = document.getElementById("aiSnapshotLabel");
+const aiSnapshotRemove = document.getElementById("aiSnapshotRemove");
+const aiMessages = document.getElementById("aiMessages");
+const aiComposerForm = document.getElementById("aiComposerForm");
+const aiPromptInput = document.getElementById("aiPromptInput");
+const aiSendBtn = document.getElementById("aiSendBtn");
+
+const AI_MIN_PANEL_WIDTH = 300;
+const AI_MIN_VIEWER_WIDTH = 320;
+let aiPanelEnabled = false;
+let aiPanelVisible = true;
+let aiPanelWidth = 400;
+let aiPanelFocused = false;
+let aiSplitterDragging = false;
+let aiLastSnapshotPushAt = 0;
+let aiSnapshotPushInFlight = false;
+let aiAttachedSnapshot = null; // { format, width, height, data_base64 }
+let aiStatusPollTimer = null;
+const pressedRemoteKeys = new Set();
+const pressedRemoteButtons = new Set();
+
+function isTargetInsideAiPanel(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  return Boolean(target.closest("#aiPanel") || target.closest("#aiSplitter"));
+}
+
+function isAiPanelFocused() {
+  if (!aiPanelEnabled || !aiPanelVisible) return false;
+  if (aiPanelFocused) return true;
+  return isTargetInsideAiPanel(document.activeElement);
+}
+
+function releasePressedRemoteInputs() {
+  for (const buttonId of pressedRemoteButtons) {
+    if (isSessionConnected) {
+      sendControlPacket("mouse", encodeMouseButton(0.5, 0.5, buttonId, false));
+    }
+  }
+  pressedRemoteButtons.clear();
+
+  for (const keycode of pressedRemoteKeys) {
+    if (isSessionConnected) {
+      sendControlPacket("keyboard", encodeKeyboard(keycode, false));
+    }
+  }
+  pressedRemoteKeys.clear();
+}
+
+function currentAiTransport() {
+  if (!isSessionConnected) return "disconnected";
+  if (webrtcPc && webrtcPc.connectionState === "connected") return "webrtc";
+  return "relay";
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function setAiSessionStatus(connected, transport) {
+  if (!aiPanelEnabled || !window.__TAURI__?.core?.invoke) return;
+  window.__TAURI__.core
+    .invoke("set_ai_session_status", { connected: !!connected, transport: transport || "disconnected" })
+    .catch(() => {});
+}
+
+function maybePushAiFrameSnapshot(jpegBytes, width, height) {
+  if ((!aiPanelEnabled && !recEnabled && !recActive) || !window.__TAURI__?.core?.invoke) return;
+  if (!jpegBytes || !jpegBytes.byteLength || aiSnapshotPushInFlight) return;
+  const now = performance.now();
+  const minIntervalMs = recActive ? 66 : 250;
+  if (now - aiLastSnapshotPushAt < minIntervalMs) return;
+  aiLastSnapshotPushAt = now;
+  aiSnapshotPushInFlight = true;
+  const jpegBase64 = bytesToBase64(jpegBytes);
+  window.__TAURI__.core
+    .invoke("update_remote_frame_snapshot", {
+      jpegBase64,
+      width,
+      height,
+      transport: currentAiTransport(),
+    })
+    .catch(() => {})
+    .finally(() => {
+      aiSnapshotPushInFlight = false;
+    });
+}
+
+function syncAiPanelLayout() {
+  if (!aiSplitter || !aiPanel) return;
+  if (!aiPanelEnabled) {
+    aiSplitter.hidden = true;
+    aiPanel.hidden = true;
+    return;
+  }
+  aiSplitter.hidden = false;
+  aiPanel.hidden = !aiPanelVisible;
+  if (aiPanelToggle) {
+    aiPanelToggle.innerHTML = aiPanelVisible ? "&rsaquo;" : "&lsaquo;";
+  }
+  if (aiPanelVisible) {
+    const maxW = Math.max(AI_MIN_PANEL_WIDTH, window.innerWidth - AI_MIN_VIEWER_WIDTH - 12);
+    aiPanelWidth = Math.min(maxW, Math.max(AI_MIN_PANEL_WIDTH, aiPanelWidth));
+    aiPanel.style.width = `${aiPanelWidth}px`;
+    aiPanel.style.flexBasis = `${aiPanelWidth}px`;
+  }
+  resizeCanvas();
+}
+
+function appendAiMessage(role, text) {
+  if (!aiMessages) return;
+  const div = document.createElement("div");
+  div.className = `ai-msg ${role}`;
+  div.textContent = text;
+  aiMessages.appendChild(div);
+  aiMessages.scrollTop = aiMessages.scrollHeight;
+}
+
+function renderAiBackendStatus(backend) {
+  if (!aiStatusDot || !aiStatusText || !backend) return;
+  const state = backend.state || "stopped";
+  aiStatusDot.className = "ai-status-dot";
+  if (state === "ready_managed" || state === "ready_external") {
+    aiStatusDot.classList.add("ready");
+    aiStatusText.textContent = state === "ready_external" ? `Ready (Ext :${backend.port})` : `Ready (:${backend.port})`;
+  } else if (state === "starting" || state === "restarting") {
+    aiStatusDot.classList.add("starting");
+    aiStatusText.textContent = state === "restarting" ? "Restarting..." : "Starting...";
+  } else if (state === "failed") {
+    aiStatusDot.classList.add("failed");
+    aiStatusText.textContent = "Offline";
+  } else {
+    aiStatusText.textContent = "Stopped";
+  }
+  if (aiStatusText.parentElement && backend.message) {
+    aiStatusText.parentElement.title = backend.message;
+  }
+}
+
+async function pollAiPanelState() {
+  if (!window.__TAURI__?.core?.invoke) return;
+  try {
+    const info = await window.__TAURI__.core.invoke("get_ai_panel_state");
+    aiPanelEnabled = Boolean(info?.enabled);
+    syncAiPanelLayout();
+    renderAiBackendStatus(info?.backend);
+    if (aiPanelEnabled && !aiStatusPollTimer) {
+      aiStatusPollTimer = setInterval(pollAiPanelState, 2500);
+    } else if (!aiPanelEnabled && aiStatusPollTimer) {
+      clearInterval(aiStatusPollTimer);
+      aiStatusPollTimer = null;
+    }
+  } catch (err) {
+    diagLog("WARN", "AI-Panel", `get_ai_panel_state failed: ${err?.message || err}`);
+  }
+}
+
+if (aiPanel) {
+  aiPanel.addEventListener("pointerdown", () => {
+    aiPanelFocused = true;
+    releasePressedRemoteInputs();
+  });
+  aiPanel.addEventListener("focusin", () => {
+    aiPanelFocused = true;
+    releasePressedRemoteInputs();
+  });
+  aiPanel.addEventListener("focusout", (event) => {
+    if (!isTargetInsideAiPanel(event.relatedTarget)) {
+      aiPanelFocused = false;
+    }
+  });
+}
+
+aiPanelToggle?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  releasePressedRemoteInputs();
+  aiPanelVisible = !aiPanelVisible;
+  if (!aiPanelVisible) aiPanelFocused = false;
+  syncAiPanelLayout();
+});
+
+aiSplitter?.addEventListener("pointerdown", (event) => {
+  if (event.target === aiPanelToggle || !aiPanelVisible) return;
+  event.preventDefault();
+  releasePressedRemoteInputs();
+  aiSplitterDragging = true;
+  aiPanelFocused = true;
+  aiSplitter.setPointerCapture?.(event.pointerId);
+});
+
+window.addEventListener("pointermove", (event) => {
+  if (!aiSplitterDragging || !aiPanelVisible) return;
+  const maxW = Math.max(AI_MIN_PANEL_WIDTH, window.innerWidth - AI_MIN_VIEWER_WIDTH - 12);
+  const proposed = window.innerWidth - event.clientX - 6;
+  aiPanelWidth = Math.min(maxW, Math.max(AI_MIN_PANEL_WIDTH, proposed));
+  syncAiPanelLayout();
+});
+
+window.addEventListener("pointerup", () => {
+  if (!aiSplitterDragging) return;
+  aiSplitterDragging = false;
+  resizeCanvas();
+});
+
+aiRetryBackendBtn?.addEventListener("click", async () => {
+  if (!window.__TAURI__?.core?.invoke) return;
+  try {
+    const st = await window.__TAURI__.core.invoke("start_ai_backend");
+    renderAiBackendStatus(st);
+    appendAiMessage("system", "Requested AI backend startup/reconnect.");
+  } catch (err) {
+    appendAiMessage("error", `Failed to start AI backend: ${err?.message || err}`);
+  }
+});
+
+aiClearBtn?.addEventListener("click", () => {
+  if (!aiMessages) return;
+  aiMessages.innerHTML = "";
+  appendAiMessage("system", "Conversation cleared.");
+});
+
+aiSnapshotRemove?.addEventListener("click", () => {
+  aiAttachedSnapshot = null;
+  if (aiSnapshotBar) aiSnapshotBar.hidden = true;
+  if (aiSnapshotPreview) aiSnapshotPreview.removeAttribute("src");
+});
+
+aiCaptureBtn?.addEventListener("click", async () => {
+  if (!window.__TAURI__?.core?.invoke) return;
+  try {
+    const res = await window.__TAURI__.core.invoke("capture_remote_screenshot", {
+      format: "png",
+      quality: 90,
+    });
+    if (!res?.ok) {
+      appendAiMessage("error", res?.error_message || "Could not capture remote screen snapshot.");
+      return;
+    }
+    aiAttachedSnapshot = res;
+    if (aiSnapshotPreview) {
+      aiSnapshotPreview.src = `data:image/${res.format};base64,${res.data_base64}`;
+    }
+    if (aiSnapshotLabel) {
+      aiSnapshotLabel.textContent = `${res.width}×${res.height} ${res.format.toUpperCase()} attached`;
+    }
+    if (aiSnapshotBar) aiSnapshotBar.hidden = false;
+  } catch (err) {
+    appendAiMessage("error", `Screenshot error: ${err?.message || err}`);
+  }
+});
+
+aiPromptInput?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    aiComposerForm?.requestSubmit?.();
+  }
+});
+
+aiComposerForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const prompt = aiPromptInput?.value?.trim() || "";
+  if (!prompt && !aiAttachedSnapshot) return;
+
+  if (prompt) {
+    appendAiMessage("user", prompt);
+    aiPromptInput.value = "";
+  } else {
+    appendAiMessage("user", "[Sent remote screenshot]");
+  }
+
+  const payload = {
+    message: prompt,
+    prompt,
+    screenshot_base64: aiAttachedSnapshot?.data_base64 || null,
+    screenshot_format: aiAttachedSnapshot?.format || null,
+  };
+  aiAttachedSnapshot = null;
+  if (aiSnapshotBar) aiSnapshotBar.hidden = true;
+  if (aiSnapshotPreview) aiSnapshotPreview.removeAttribute("src");
+
+  if (!window.__TAURI__?.core?.invoke) {
+    appendAiMessage("error", "Tauri bridge is unavailable.");
+    return;
+  }
+
+  // Pending Phase 5: replace placeholder route/schema once ai-interview-assistant repo is provided.
+  if (aiSendBtn) aiSendBtn.disabled = true;
+  try {
+    const resp = await window.__TAURI__.core.invoke("ai_backend_request", {
+      method: "POST",
+      path: "/api/chat",
+      bodyJson: JSON.stringify(payload),
+    });
+    if (resp?.ok) {
+      let replyText = resp.body || "(empty response)";
+      try {
+        const parsed = JSON.parse(resp.body);
+        replyText = parsed.reply || parsed.response || parsed.answer || parsed.message || resp.body;
+      } catch (_) {}
+      appendAiMessage("assistant", String(replyText));
+    } else {
+      const detail = resp?.error || `HTTP ${resp?.status || 0}: ${resp?.body || "Backend unavailable"}`;
+      appendAiMessage("error", `AI backend error: ${detail}`);
+    }
+  } catch (err) {
+    appendAiMessage("error", `AI request failed: ${err?.message || err}`);
+  } finally {
+    if (aiSendBtn) aiSendBtn.disabled = false;
+  }
+});
+
+window.addEventListener("resize", () => {
+  if (aiPanelEnabled) syncAiPanelLayout();
+});
+
+pollAiPanelState();
+
+// ════════════════════════════════════════════════════════
+//   Session Recording (MP4 + Mic/System AAC), Host Red Dot
+//   & Optional Remote Audio Streaming (AudioData: 12)
+// ════════════════════════════════════════════════════════
+const recordingToggleBtn = document.getElementById("recordingToggleBtn");
+const recordingToggleText = document.getElementById("recordingToggleText");
+const recAudioModeBtn = document.getElementById("recAudioModeBtn");
+const recAudioModeText = document.getElementById("recAudioModeText");
+const recStatusNote = document.getElementById("recStatusNote");
+const recBadge = document.getElementById("recBadge");
+const recBadgeText = document.getElementById("recBadgeText");
+const remoteAudioToggle = document.getElementById("remoteAudioToggle");
+
+const REC_AUDIO_CYCLE = [3, 1, 2, 0]; // Mic+System, Mic only, System only, Off
+const REC_AUDIO_LABELS = {
+  3: "Audio: Mic + System",
+  1: "Audio: Mic only",
+  2: "Audio: System only",
+  0: "Audio: Off",
+};
+
+let recEnabled = false;
+let recActive = false;
+let recStarting = false;
+let recAudioMode = 3;
+let recNoticeTimer = null;
+let recStatusTimer = null;
+let remoteAudioEnabled = false;
+
+function formatRecDuration(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function setRecNote(text) {
+  if (!recStatusNote) return;
+  const trimmed = (text || "").trim();
+  recStatusNote.textContent = trimmed;
+  recStatusNote.hidden = !trimmed;
+}
+
+function updateRecUi(durationSec = 0) {
+  if (recordingToggleBtn) {
+    recordingToggleBtn.classList.toggle("active", recActive || recEnabled);
+  }
+  if (recordingToggleText) {
+    recordingToggleText.textContent = recActive
+      ? `Recording: ON (${formatRecDuration(durationSec)})`
+      : recEnabled
+        ? "Recording: Waiting..."
+        : "Recording: OFF";
+  }
+  if (recAudioModeBtn) {
+    recAudioModeBtn.disabled = recActive;
+  }
+  if (recAudioModeText) {
+    recAudioModeText.textContent = REC_AUDIO_LABELS[recAudioMode] || "Audio: Mic + System";
+  }
+  if (recBadge) {
+    recBadge.hidden = !recActive;
+  }
+  if (recBadgeText && recActive) {
+    recBadgeText.textContent = `REC ${formatRecDuration(durationSec)}`;
+  }
+}
+
+function setHostRecordingNotice(recording) {
+  if (!window.__TAURI__?.core?.invoke) return;
+  window.__TAURI__.core.invoke("set_recording_notice", { recording: !!recording }).catch(() => {});
+}
+
+function sendRecordingNoticeToHost(recording) {
+  sendControlPacket("recording", encodeRecordingState(!!recording));
+}
+
+async function maybeStartSessionRecording() {
+  if (!recEnabled || recActive || recStarting || !isSessionConnected || viewer.hidden) return;
+  if (!window.__TAURI__?.core?.invoke) return;
+  recStarting = true;
+  try {
+    await window.__TAURI__.core.invoke("set_recording_frame_cache_enabled", { enabled: true });
+    if ((recAudioMode & 1) !== 0) {
+      const micPerm = await window.__TAURI__.core.invoke("check_mic_permission").catch(() => "authorized");
+      if (micPerm === "not_determined") {
+        await window.__TAURI__.core.invoke("request_mic_permission").catch(() => {});
+      }
+    }
+    const status = await window.__TAURI__.core.invoke("start_recording", { audioMode: recAudioMode });
+    recActive = !!status?.active;
+    if (recActive) {
+      const noteParts = [];
+      if (status.notes) noteParts.push(status.notes.trim());
+      if ((recAudioMode & 2) !== 0 && status.has_audio) {
+        noteParts.push("Use headphones to avoid recording call audio twice.");
+      }
+      setRecNote(noteParts.join(" "));
+      sendRecordingNoticeToHost(true);
+      clearInterval(recNoticeTimer);
+      recNoticeTimer = setInterval(() => {
+        if (recActive && isSessionConnected) sendRecordingNoticeToHost(true);
+      }, 2000);
+      clearInterval(recStatusTimer);
+      recStatusTimer = setInterval(async () => {
+        if (!recActive) return;
+        const st = await window.__TAURI__.core.invoke("get_recording_status").catch(() => null);
+        if (st) {
+          recActive = !!st.active;
+          updateRecUi(st.duration_sec);
+          if (st.last_error) setRecNote(st.last_error);
+        }
+      }, 500);
+    }
+    updateRecUi(status?.duration_sec || 0);
+  } catch (err) {
+    recActive = false;
+    setRecNote(err?.message || String(err));
+    updateRecUi(0);
+  } finally {
+    recStarting = false;
+  }
+}
+
+async function stopSessionRecording(keepToggle = false) {
+  if (!keepToggle) recEnabled = false;
+  clearInterval(recNoticeTimer);
+  recNoticeTimer = null;
+  clearInterval(recStatusTimer);
+  recStatusTimer = null;
+  const wasActive = recActive;
+  recActive = false;
+  if (wasActive) sendRecordingNoticeToHost(false);
+  updateRecUi(0);
+  if (!window.__TAURI__?.core?.invoke) return;
+  try {
+    const st = await window.__TAURI__.core.invoke("stop_recording");
+    if (st?.video_frames > 0 && st?.path) {
+      setRecNote(`Saved: ${st.path}`);
+    } else if (st?.last_error) {
+      setRecNote(st.last_error);
+    }
+  } catch (_) {}
+}
+
+recordingToggleBtn?.addEventListener("click", async () => {
+  if (recEnabled || recActive) {
+    await stopSessionRecording(false);
+    return;
+  }
+  recEnabled = true;
+  setRecNote("");
+  if (window.__TAURI__?.core?.invoke) {
+    await window.__TAURI__.core.invoke("set_recording_frame_cache_enabled", { enabled: true }).catch(() => {});
+  }
+  updateRecUi(0);
+  await maybeStartSessionRecording();
+});
+
+recAudioModeBtn?.addEventListener("click", () => {
+  if (recActive) return;
+  const idx = REC_AUDIO_CYCLE.indexOf(recAudioMode);
+  recAudioMode = REC_AUDIO_CYCLE[(idx + 1) % REC_AUDIO_CYCLE.length];
+  updateRecUi(0);
+});
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function handleIncomingAudioData(payload) {
+  if (!remoteAudioEnabled || !window.__TAURI__?.core?.invoke) return;
+  const decoded = decodeAudioData(payload);
+  if (!decoded || !decoded.pcm.byteLength) return;
+  const pcmBase64 = bytesToBase64(decoded.pcm);
+  window.__TAURI__.core
+    .invoke("play_remote_audio_pcm", {
+      sampleRate: decoded.sampleRate,
+      channels: decoded.channels,
+      bitsPerSample: decoded.bitsPerSample,
+      pcmBase64,
+    })
+    .catch(() => {});
+}
+
+function stopRemoteAudio() {
+  remoteAudioEnabled = false;
+  if (remoteAudioToggle) remoteAudioToggle.checked = false;
+  if (!window.__TAURI__?.core?.invoke) return;
+  window.__TAURI__.core.invoke("set_remote_audio_streaming", { enabled: false }).catch(() => {});
+  window.__TAURI__.core.invoke("stop_remote_audio_playback").catch(() => {});
+}
+
+remoteAudioToggle?.addEventListener("change", async () => {
+  remoteAudioEnabled = !!remoteAudioToggle.checked;
+  if (!window.__TAURI__?.core?.invoke) return;
+  if (!remoteAudioEnabled) {
+    window.__TAURI__.core.invoke("set_remote_audio_streaming", { enabled: false }).catch(() => {});
+    window.__TAURI__.core.invoke("stop_remote_audio_playback").catch(() => {});
+    return;
+  }
+  if (hostApproved) {
+    try {
+      const notes = await window.__TAURI__.core.invoke("set_remote_audio_streaming", {
+        enabled: true,
+        includeMic: false,
+        includeSystem: true,
+      });
+      if (notes) setRecNote(notes);
+    } catch (err) {
+      remoteAudioEnabled = false;
+      remoteAudioToggle.checked = false;
+      setRecNote(err?.message || String(err));
+    }
+  }
+});
+
+if (window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event
+    .listen("gupt-host-audio-chunk", (event) => {
+      if (!remoteAudioEnabled || !hostApproved || !isSessionConnected) return;
+      const d = event?.payload;
+      if (!d?.pcm_base64) return;
+      const pcmBytes = base64ToBytes(d.pcm_base64);
+      const pkt = encodeAudioData(d.sample_rate || 48000, d.channels || 2, d.bits_per_sample || 16, pcmBytes);
+      if (relayAuthenticated && relay?.readyState === WebSocket.OPEN) {
+        try {
+          relay.send(pkt);
+        } catch (_) {}
+      }
+    })
+    .catch(() => {});
+}
+
+updateRecUi(0);

@@ -176,7 +176,9 @@ pub fn capture_main_display_bgra() -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width as u32, height as u32, out))
 }
 
-/// Scales a raw CoreGraphics BGRA buffer directly to packed RGB with 2x2 box averaging when downscaling.
+/// Scales a raw CoreGraphics BGRA buffer directly to packed RGB:
+/// - Uses an exact 2x2 box average for clean 2:1 Retina downscales.
+/// - Uses fixed-point bilinear interpolation for fractional scales to avoid text aliasing/shimmer.
 pub fn scale_raw_bgra_to_rgb(
     src: &[u8],
     src_w: usize,
@@ -205,25 +207,32 @@ pub fn scale_raw_bgra_to_rgb(
     let dst_w = target_w as usize;
     let dst_h = target_h as usize;
     let mut rgb = vec![0u8; dst_w * dst_h * 3];
-    let downscale_x = dst_w < src_w;
-    let downscale_y = dst_h < src_h;
 
-    let sx_offsets: Vec<(usize, usize)> = (0..dst_w)
-        .map(|dx| {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
-            let sx1 = if downscale_x { (sx + 1).min(src_w - 1) } else { sx };
-            (sx * bytes_per_pixel, sx1 * bytes_per_pixel)
-        })
-        .collect();
+    if dst_w == src_w && dst_h == src_h {
+        // 1:1 native copy (BGRA -> RGB)
+        for y in 0..dst_h {
+            let src_row = y * bytes_per_row;
+            let dst_row = y * dst_w * 3;
+            for x in 0..dst_w {
+                let s = src_row + x * bytes_per_pixel;
+                let d = dst_row + x * 3;
+                rgb[d] = src[s + 2];
+                rgb[d + 1] = src[s + 1];
+                rgb[d + 2] = src[s];
+            }
+        }
+        return Ok((dst_w as u32, dst_h as u32, rgb));
+    }
 
-    if downscale_x || downscale_y {
+    if dst_w * 2 == src_w && dst_h * 2 == src_h {
+        // Exact 2:1 Retina box filter (sharpest & fastest path)
         for dy in 0..dst_h {
-            let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
-            let sy1 = if downscale_y { (sy + 1).min(src_h - 1) } else { sy };
-            let row0 = sy * bytes_per_row;
-            let row1 = sy1 * bytes_per_row;
+            let row0 = (dy * 2) * bytes_per_row;
+            let row1 = row0 + bytes_per_row;
             let dst_row = dy * dst_w * 3;
-            for (dx, &(ox0, ox1)) in sx_offsets.iter().enumerate() {
+            for dx in 0..dst_w {
+                let ox0 = (dx * 2) * bytes_per_pixel;
+                let ox1 = ox0 + bytes_per_pixel;
                 let s00 = row0 + ox0;
                 let s10 = row0 + ox1;
                 let s01 = row1 + ox0;
@@ -234,18 +243,53 @@ pub fn scale_raw_bgra_to_rgb(
                 rgb[d + 2] = ((src[s00] as u16 + src[s10] as u16 + src[s01] as u16 + src[s11] as u16 + 2) >> 2) as u8;
             }
         }
+        return Ok((dst_w as u32, dst_h as u32, rgb));
+    }
+
+    // Fixed-point bilinear interpolation (8-bit subpixel precision) for crisp text at any ratio
+    let x_ratio = if dst_w > 1 {
+        (((src_w - 1) as u64) << 8) / ((dst_w - 1) as u64)
     } else {
-        for dy in 0..dst_h {
-            let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
-            let src_row = sy * bytes_per_row;
-            let dst_row = dy * dst_w * 3;
-            for (dx, &(ox0, _)) in sx_offsets.iter().enumerate() {
-                let s = src_row + ox0;
-                let d = dst_row + dx * 3;
-                rgb[d] = src[s + 2];
-                rgb[d + 1] = src[s + 1];
-                rgb[d + 2] = src[s];
-            }
+        0
+    };
+    let y_ratio = if dst_h > 1 {
+        (((src_h - 1) as u64) << 8) / ((dst_h - 1) as u64)
+    } else {
+        0
+    };
+
+    let x_params: Vec<(usize, usize, u32, u32)> = (0..dst_w)
+        .map(|dx| {
+            let fx = dx as u64 * x_ratio;
+            let sx0 = (fx >> 8).min((src_w - 1) as u64) as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let wx = (fx & 0xFF) as u32;
+            (sx0 * bytes_per_pixel, sx1 * bytes_per_pixel, 256 - wx, wx)
+        })
+        .collect();
+
+    for dy in 0..dst_h {
+        let fy = dy as u64 * y_ratio;
+        let sy0 = (fy >> 8).min((src_h - 1) as u64) as usize;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let wy = (fy & 0xFF) as u32;
+        let wy_inv = 256 - wy;
+        let row0 = sy0 * bytes_per_row;
+        let row1 = sy1 * bytes_per_row;
+        let dst_row = dy * dst_w * 3;
+        for (dx, &(ox0, ox1, wx_inv, wx)) in x_params.iter().enumerate() {
+            let w00 = wx_inv * wy_inv;
+            let w10 = wx * wy_inv;
+            let w01 = wx_inv * wy;
+            let w11 = wx * wy;
+            let s00 = row0 + ox0;
+            let s10 = row0 + ox1;
+            let s01 = row1 + ox0;
+            let s11 = row1 + ox1;
+            let d = dst_row + dx * 3;
+            rgb[d] = ((src[s00 + 2] as u32 * w00 + src[s10 + 2] as u32 * w10 + src[s01 + 2] as u32 * w01 + src[s11 + 2] as u32 * w11 + 32768) >> 16) as u8;
+            rgb[d + 1] = ((src[s00 + 1] as u32 * w00 + src[s10 + 1] as u32 * w10 + src[s01 + 1] as u32 * w01 + src[s11 + 1] as u32 * w11 + 32768) >> 16) as u8;
+            rgb[d + 2] = ((src[s00] as u32 * w00 + src[s10] as u32 * w10 + src[s01] as u32 * w01 + src[s11] as u32 * w11 + 32768) >> 16) as u8;
         }
     }
 
@@ -460,5 +504,22 @@ mod tests {
         let (w, h, rgb) = scale_raw_bgra_to_rgb(&bgra, 2, 2, 8, 4, 0.5, 1920).unwrap();
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgb, vec![40, 30, 20]);
+    }
+
+    #[test]
+    fn downscales_fractional_ratio_with_bilinear_interpolation() {
+        // 4x1 BGRA gradient: R=0, 100, 200, 255 -> 3x1 bilinear
+        let bgra = vec![
+            0, 0, 0, 255,
+            0, 0, 100, 255,
+            0, 0, 200, 255,
+            0, 0, 255, 255,
+        ];
+        let (w, h, rgb) = scale_raw_bgra_to_rgb(&bgra, 4, 1, 16, 4, 0.75, 1920).unwrap();
+        assert_eq!((w, h), (3, 1));
+        // Edges preserved exactly; middle pixel smoothly interpolated between 100 and 200 (~150)
+        assert_eq!(rgb[0], 0);
+        assert!((145..=155).contains(&rgb[3]), "expected middle R ~150, got {}", rgb[3]);
+        assert_eq!(rgb[6], 255);
     }
 }

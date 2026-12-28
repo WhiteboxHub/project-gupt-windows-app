@@ -20,10 +20,12 @@ export const MessageType = Object.freeze({
   WebRtcOffer: 19,
   WebRtcAnswer: 20,
   WebRtcCandidate: 21,
+  RecordingState: 22,
 });
 
 const HEADER_SIZE = 5;
 const FRAME_HEADER_SIZE = 41;
+const AUDIO_HEADER_SIZE = 12;
 const WEBRTC_SDP_HEADER_SIZE = 52;
 const WEBRTC_CANDIDATE_HEADER_SIZE = 120;
 
@@ -226,6 +228,41 @@ export function decodeWebRtcCandidate(payload) {
   const ufrag = readAscii(payload, 84, 32);
   const candidate = new TextDecoder().decode(payload.subarray(WEBRTC_CANDIDATE_HEADER_SIZE, WEBRTC_CANDIDATE_HEADER_SIZE + candLen));
   return { sessionId, role, sdpMid, sdpMLineIndex, ufrag, candidate };
+}
+
+export function encodeRecordingState(recording) {
+  return encodeMessage(MessageType.RecordingState, new Uint8Array([recording ? 1 : 0]));
+}
+
+export function decodeRecordingState(payload) {
+  if (!payload || payload.byteLength < 1) return null;
+  return { recording: payload[0] !== 0 };
+}
+
+export function encodeAudioData(sampleRate, channels, bitsPerSample, pcmBytes) {
+  const bytes = pcmBytes instanceof Uint8Array ? pcmBytes : new Uint8Array(pcmBytes || 0);
+  const payload = new Uint8Array(AUDIO_HEADER_SIZE + bytes.byteLength);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, sampleRate >>> 0, true);
+  view.setUint16(4, channels & 0xFFFF, true);
+  view.setUint16(6, bitsPerSample & 0xFFFF, true);
+  view.setUint32(8, bytes.byteLength >>> 0, true);
+  if (bytes.byteLength > 0) {
+    payload.set(bytes, AUDIO_HEADER_SIZE);
+  }
+  return encodeMessage(MessageType.AudioData, payload);
+}
+
+export function decodeAudioData(payload) {
+  if (!payload || payload.byteLength < AUDIO_HEADER_SIZE) return null;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const sampleRate = view.getUint32(0, true);
+  const channels = view.getUint16(4, true);
+  const bitsPerSample = view.getUint16(6, true);
+  const dataSize = view.getUint32(8, true);
+  if (dataSize > 4 * 1024 * 1024 || AUDIO_HEADER_SIZE + dataSize > payload.byteLength) return null;
+  const pcm = payload.subarray(AUDIO_HEADER_SIZE, AUDIO_HEADER_SIZE + dataSize);
+  return { sampleRate, channels, bitsPerSample, dataSize, pcm };
 }
 
 export function isV2ServerVersion(version) {

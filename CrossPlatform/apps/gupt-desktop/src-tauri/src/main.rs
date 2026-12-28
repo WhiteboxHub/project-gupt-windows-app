@@ -1,6 +1,17 @@
 #![allow(unused_imports, dead_code)]
 
+mod audio_stream;
+mod backend_manager;
+mod ipc_bridge;
+mod recorder;
+mod screenshot_service;
+
+use audio_stream::RemoteAudioStreamer;
+use backend_manager::{BackendManagerConfig, BackendProcessManager, BackendStatusInfo};
 use base64::{engine::general_purpose, Engine as _};
+use ipc_bridge::{BridgeConfig, BridgeScreenshotRequest, UnixSocketBridge};
+use recorder::{RecordingStatus, SessionRecorder};
+use screenshot_service::ScreenshotService;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use gupt_core::platform;
 use gupt_core::platform::macos_input::MacModifierState;
@@ -25,12 +36,412 @@ use tauri::{
 
 const MOUSE_BUTTON_MOVE_ONLY: u8 = 255;
 static FORCE_CAPTURE_NEXT: AtomicBool = AtomicBool::new(false);
+static AI_PANEL_ENABLED: AtomicBool = AtomicBool::new(false);
+static FRAME_CACHE_FOR_RECORDING: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static SIGNAL_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: i32) {
+    SIGNAL_SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_cleanup_handler() {
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGINT, handle_termination_signal);
+        signal(SIGTERM, handle_termination_signal);
+    }
+    std::thread::spawn(|| {
+        while !SIGNAL_SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        cleanup_all_runtime_services();
+        std::process::exit(0);
+    });
+}
 
 lazy_static! {
     static ref INPUT: Mutex<Option<Enigo>> = Mutex::new(None);
     static ref DIAG_LOG_MTX: Mutex<()> = Mutex::new(());
     static ref MAC_MODIFIERS: Mutex<MacModifierState> = Mutex::new(MacModifierState::default());
     static ref LAST_CAPTURE_SIG: Mutex<(u64, u32, u32, u128)> = Mutex::new((0, 0, 0, 0));
+    static ref SCREENSHOT_SVC: ScreenshotService = ScreenshotService::new();
+    static ref IPC_BRIDGE: Mutex<Option<UnixSocketBridge>> = Mutex::new(None);
+    static ref BACKEND_MGR: Mutex<Option<BackendProcessManager>> = Mutex::new(None);
+    static ref SESSION_RECORDER: Mutex<SessionRecorder> = Mutex::new(SessionRecorder::new());
+    static ref AUDIO_STREAMER: Mutex<RemoteAudioStreamer> = Mutex::new(RemoteAudioStreamer::new());
+}
+
+fn cleanup_all_runtime_services() {
+    let _ = update_keep_awake(false);
+    recorder::set_recording_notice(false);
+    if let Ok(mut rec) = SESSION_RECORDER.lock() {
+        let _ = rec.stop();
+    }
+    if let Ok(mut streamer) = AUDIO_STREAMER.lock() {
+        streamer.stop();
+    }
+    audio_stream::stop_playback();
+    stop_ai_services();
+}
+
+fn configured_ai_backend_port() -> u16 {
+    std::env::var("GUPT_AI_BACKEND_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8765)
+}
+
+fn resolve_ai_panel_enabled(port: u16) -> bool {
+    let mut cli_override: Option<bool> = None;
+    for arg in std::env::args().skip(1) {
+        if arg == "--ai-panel" {
+            cli_override = Some(true);
+        } else if arg == "--no-ai-panel" {
+            cli_override = Some(false);
+        }
+    }
+    cli_override.unwrap_or_else(|| backend_manager::has_backend_companion(port))
+}
+
+fn start_ai_services_if_needed(port: u16) {
+    if !AI_PANEL_ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let bridge_cfg = BridgeConfig::default();
+    let sock_path = bridge_cfg.socket_path.clone();
+    let token_path = bridge_cfg.token_file_path.clone();
+
+    if let Ok(mut slot) = IPC_BRIDGE.lock() {
+        if slot.is_none() {
+            let mut bridge = UnixSocketBridge::new(bridge_cfg);
+            let status_svc = SCREENSHOT_SVC.clone();
+            bridge.set_status_callback(std::sync::Arc::new(move || status_svc.status_snapshot()));
+            let shot_svc = SCREENSHOT_SVC.clone();
+            bridge.set_screenshot_callback(std::sync::Arc::new(move |req| {
+                shot_svc.capture_remote_frame(req)
+            }));
+            match bridge.start() {
+                Ok(()) => {
+                    std::env::set_var("GUPT_TOKEN_PATH", bridge.token_file_path());
+                    std::env::set_var("GUPT_BRIDGE_SOCKET", bridge.socket_path());
+                    println!(
+                        "[Gupt-AI] IPC bridge listening on {}",
+                        bridge.socket_path().display()
+                    );
+                    *slot = Some(bridge);
+                }
+                Err(err) => {
+                    println!("[Gupt-AI] Failed to start IPC bridge: {err}");
+                }
+            }
+        }
+    }
+
+    if let Ok(mut slot) = BACKEND_MGR.lock() {
+        if slot.is_none() {
+            let mut cfg = BackendManagerConfig::default();
+            cfg.port = port;
+            cfg.socket_path = Some(sock_path);
+            cfg.token_file_path = Some(token_path);
+            let mut mgr = BackendProcessManager::new(cfg);
+            mgr.start();
+            *slot = Some(mgr);
+        }
+    }
+}
+
+fn stop_ai_services() {
+    if let Ok(mut slot) = BACKEND_MGR.lock() {
+        if let Some(mut mgr) = slot.take() {
+            mgr.stop();
+        }
+    }
+    if let Ok(mut slot) = IPC_BRIDGE.lock() {
+        if let Some(mut bridge) = slot.take() {
+            bridge.stop();
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AiPanelStateResponse {
+    enabled: bool,
+    port: u16,
+    backend: BackendStatusInfo,
+    socket_path: String,
+    token_file_path: String,
+}
+
+#[derive(Serialize)]
+struct ScreenshotResponse {
+    ok: bool,
+    format: String,
+    width: u32,
+    height: u32,
+    timestamp_ms: u64,
+    data_base64: String,
+    error_code: String,
+    error_message: String,
+}
+
+#[derive(Serialize)]
+struct AiBackendHttpResponse {
+    ok: bool,
+    status: u16,
+    body: String,
+    error: String,
+}
+
+#[tauri::command]
+fn get_ai_panel_state() -> AiPanelStateResponse {
+    let port = configured_ai_backend_port();
+    let enabled = AI_PANEL_ENABLED.load(Ordering::SeqCst);
+    let backend = BACKEND_MGR
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|m| m.status()))
+        .unwrap_or(BackendStatusInfo {
+            state: backend_manager::BackendState::Stopped,
+            message: if enabled {
+                "AI backend not started yet.".to_string()
+            } else {
+                "AI panel disabled.".to_string()
+            },
+            port,
+            owns_backend: false,
+            restart_count: 0,
+        });
+    let cfg = BridgeConfig::default();
+    AiPanelStateResponse {
+        enabled,
+        port,
+        backend,
+        socket_path: cfg.socket_path.to_string_lossy().to_string(),
+        token_file_path: cfg.token_file_path.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn start_ai_backend() -> Result<BackendStatusInfo, String> {
+    let port = configured_ai_backend_port();
+    if let Ok(mut slot) = BACKEND_MGR.lock() {
+        if let Some(mut old) = slot.take() {
+            old.stop();
+        }
+        let mut cfg = BackendManagerConfig::default();
+        cfg.port = port;
+        let mut mgr = BackendProcessManager::new(cfg);
+        mgr.start();
+        let st = mgr.status();
+        *slot = Some(mgr);
+        return Ok(st);
+    }
+    Err("Backend manager lock was poisoned".to_string())
+}
+
+#[tauri::command]
+fn set_ai_session_status(connected: bool, transport: String) {
+    if !AI_PANEL_ENABLED.load(Ordering::SeqCst) && !FRAME_CACHE_FOR_RECORDING.load(Ordering::SeqCst) {
+        return;
+    }
+    SCREENSHOT_SVC.set_session_status(connected, &transport);
+}
+
+#[tauri::command]
+fn update_remote_frame_snapshot(
+    jpeg_base64: String,
+    width: u32,
+    height: u32,
+    transport: String,
+) -> Result<(), String> {
+    if !AI_PANEL_ENABLED.load(Ordering::SeqCst) && !FRAME_CACHE_FOR_RECORDING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let bytes = general_purpose::STANDARD
+        .decode(jpeg_base64)
+        .map_err(|e| format!("invalid base64 frame snapshot: {e}"))?;
+    SCREENSHOT_SVC.update_jpeg_frame(bytes, width, height, &transport);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_recording_frame_cache_enabled(enabled: bool) {
+    FRAME_CACHE_FOR_RECORDING.store(enabled, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn start_recording(audio_mode: i32) -> Result<RecordingStatus, String> {
+    FRAME_CACHE_FOR_RECORDING.store(true, Ordering::SeqCst);
+    let mut rec = SESSION_RECORDER
+        .lock()
+        .map_err(|_| "recording controller lock was poisoned".to_string())?;
+    rec.start(SCREENSHOT_SVC.clone(), audio_mode)
+}
+
+#[tauri::command]
+fn stop_recording() -> RecordingStatus {
+    FRAME_CACHE_FOR_RECORDING.store(false, Ordering::SeqCst);
+    match SESSION_RECORDER.lock() {
+        Ok(mut rec) => rec.stop(),
+        Err(_) => RecordingStatus::default(),
+    }
+}
+
+#[tauri::command]
+fn get_recording_status() -> RecordingStatus {
+    SESSION_RECORDER
+        .lock()
+        .map(|rec| rec.status())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn set_recording_notice(recording: bool) {
+    recorder::set_recording_notice(recording);
+}
+
+#[tauri::command]
+fn check_mic_permission() -> String {
+    recorder::mic_permission_status().to_string()
+}
+
+#[tauri::command]
+fn request_mic_permission() {
+    recorder::request_mic_permission();
+}
+
+#[tauri::command]
+fn set_remote_audio_streaming(
+    app: tauri::AppHandle,
+    enabled: bool,
+    include_mic: Option<bool>,
+    include_system: Option<bool>,
+) -> Result<String, String> {
+    let mut streamer = AUDIO_STREAMER
+        .lock()
+        .map_err(|_| "audio streamer lock was poisoned".to_string())?;
+    if !enabled {
+        streamer.stop();
+        return Ok(String::new());
+    }
+    streamer.start(
+        app,
+        include_mic.unwrap_or(false),
+        include_system.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn play_remote_audio_pcm(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    pcm_base64: String,
+) -> Result<bool, String> {
+    let bytes = general_purpose::STANDARD
+        .decode(pcm_base64)
+        .map_err(|e| format!("invalid base64 audio payload: {e}"))?;
+    Ok(audio_stream::play_pcm(
+        sample_rate,
+        channels,
+        bits_per_sample,
+        &bytes,
+    ))
+}
+
+#[tauri::command]
+fn stop_remote_audio_playback() {
+    audio_stream::stop_playback();
+}
+
+#[tauri::command]
+fn capture_remote_screenshot(format: Option<String>, quality: Option<i32>) -> ScreenshotResponse {
+    let req = BridgeScreenshotRequest {
+        request_id: "ui-capture".to_string(),
+        format: format.unwrap_or_else(|| "png".to_string()),
+        quality: quality.unwrap_or(90),
+        mode: "full".to_string(),
+    };
+    let res = SCREENSHOT_SVC.capture_remote_frame(&req);
+    let data_base64 = if res.ok {
+        general_purpose::STANDARD.encode(&res.image_bytes)
+    } else {
+        String::new()
+    };
+    ScreenshotResponse {
+        ok: res.ok,
+        format: res.format,
+        width: res.width,
+        height: res.height,
+        timestamp_ms: res.timestamp_ms,
+        data_base64,
+        error_code: res.error_code,
+        error_message: res.error_message,
+    }
+}
+
+#[tauri::command]
+fn ai_backend_request(
+    method: String,
+    path: String,
+    body_json: Option<String>,
+) -> AiBackendHttpResponse {
+    let trimmed = path.trim();
+    if !trimmed.starts_with('/') || trimmed.contains("..") || trimmed.contains("://") {
+        return AiBackendHttpResponse {
+            ok: false,
+            status: 0,
+            body: String::new(),
+            error: "Invalid loopback API path".to_string(),
+        };
+    }
+    let upper = method.to_uppercase();
+    if upper != "GET" && upper != "POST" {
+        return AiBackendHttpResponse {
+            ok: false,
+            status: 0,
+            body: String::new(),
+            error: "Only GET and POST are allowed".to_string(),
+        };
+    }
+
+    let port = configured_ai_backend_port();
+    let payload_bytes = body_json.as_deref().map(|s| s.as_bytes());
+    let headers: Vec<(&str, &str)> = if payload_bytes.is_some() {
+        vec![("Content-Type", "application/json")]
+    } else {
+        Vec::new()
+    };
+    match backend_manager::loopback_http_request(
+        port,
+        &upper,
+        trimmed,
+        &headers,
+        payload_bytes,
+        Duration::from_secs(20),
+    ) {
+        Ok((status, body)) => AiBackendHttpResponse {
+            ok: (200..300).contains(&status),
+            status,
+            body,
+            error: String::new(),
+        },
+        Err(err) => AiBackendHttpResponse {
+            ok: false,
+            status: 0,
+            body: String::new(),
+            error: err,
+        },
+    }
 }
 
 fn update_keep_awake(active: bool) -> Result<(), String> {
@@ -117,8 +528,8 @@ async fn capture_screen_jpeg(
                 std::thread::sleep(Duration::from_millis(wait_ms));
             }
             let scale_clamped = scale.unwrap_or(1.0).clamp(0.25, 1.0);
-            let quality_clamped = quality.unwrap_or(65).clamp(30, 95);
-            let max_dim_clamped = max_dim.unwrap_or(1440).clamp(640, 1920);
+            let quality_clamped = quality.unwrap_or(82).clamp(30, 95);
+            let max_dim_clamped = max_dim.unwrap_or(1920).clamp(640, 2560);
             let (dst_w, dst_h, rgb) =
                 platform::macos::capture_main_display_scaled_rgb(scale_clamped, max_dim_clamped)?;
 
@@ -506,6 +917,20 @@ fn main() {
     if let Ok(log_dir) = gupt_log_dir() {
         println!("[Gupt-Rust] Diagnostic log file: {}", log_dir.join("session.log").display());
     }
+    #[cfg(unix)]
+    install_signal_cleanup_handler();
+    let ai_port = configured_ai_backend_port();
+    let ai_enabled = resolve_ai_panel_enabled(ai_port);
+    AI_PANEL_ENABLED.store(ai_enabled, Ordering::SeqCst);
+    println!(
+        "[Gupt-AI] Integrated AI Assistant panel: {} (port {})",
+        if ai_enabled { "enabled" } else { "disabled" },
+        ai_port
+    );
+    if ai_enabled {
+        start_ai_services_if_needed(ai_port);
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show_gupt", "Show Gupt", true, None::<&str>)?;
@@ -523,7 +948,7 @@ fn main() {
                         let _ = app.emit("gupt-tray-stop-hosting", ());
                     }
                     "quit_gupt" => {
-                        let _ = update_keep_awake(false);
+                        cleanup_all_runtime_services();
                         app.exit(0);
                     }
                     _ => {}
@@ -551,15 +976,36 @@ fn main() {
             set_fullscreen,
             is_fullscreen,
             set_keep_awake,
-            set_host_background_mode
+            set_host_background_mode,
+            get_ai_panel_state,
+            start_ai_backend,
+            set_ai_session_status,
+            update_remote_frame_snapshot,
+            capture_remote_screenshot,
+            ai_backend_request,
+            set_recording_frame_cache_enabled,
+            start_recording,
+            stop_recording,
+            get_recording_status,
+            set_recording_notice,
+            check_mic_permission,
+            request_mic_permission,
+            set_remote_audio_streaming,
+            play_remote_audio_pcm,
+            stop_remote_audio_playback
         ])
         .on_window_event(|_window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
-                let _ = update_keep_awake(false);
+                cleanup_all_runtime_services();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run Gupt desktop app");
+        .build(tauri::generate_context!())
+        .expect("failed to build Gupt desktop app")
+        .run(|_app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+                cleanup_all_runtime_services();
+            }
+        });
 }
 
 fn input_controller() -> Result<std::sync::MutexGuard<'static, Option<Enigo>>, String> {
