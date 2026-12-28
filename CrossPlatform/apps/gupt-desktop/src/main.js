@@ -27,8 +27,20 @@ import {
 
 const DEFAULT_SIGNALING_HOST = "gupt-signal-server-560359652969.us-central1.run.app";
 const urlParams = new URLSearchParams(window.location.search);
-const SIGNALING_HOST = urlParams.get("signalHost") || window.localStorage?.getItem("gupt.signalHost") || DEFAULT_SIGNALING_HOST;
-const SIGNALING_SCHEME = urlParams.get("insecure") === "1" ? "http" : "https";
+const envSignalingUrl = (typeof import.meta !== "undefined" && import.meta.env?.VITE_GUPT_SIGNALING_URL) || "";
+let envSignalingHost = "";
+let envSignalingScheme = "";
+if (envSignalingUrl) {
+  try {
+    const parsedEnvUrl = new URL(envSignalingUrl.includes("://") ? envSignalingUrl : `https://${envSignalingUrl}`);
+    envSignalingHost = parsedEnvUrl.host;
+    envSignalingScheme = parsedEnvUrl.protocol.replace(":", "");
+  } catch (e) {
+    envSignalingHost = envSignalingUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  }
+}
+const SIGNALING_HOST = urlParams.get("signalHost") || window.localStorage?.getItem("gupt.signalHost") || envSignalingHost || DEFAULT_SIGNALING_HOST;
+const SIGNALING_SCHEME = urlParams.get("insecure") === "1" ? "http" : (envSignalingScheme || "https");
 const WS_SCHEME = SIGNALING_SCHEME === "http" ? "ws" : "wss";
 const HTTP_BASE = `${SIGNALING_SCHEME}://${SIGNALING_HOST}`;
 const RELAY_BASE_V2 = `${WS_SCHEME}://${SIGNALING_HOST}/relay-v2`;
@@ -1052,7 +1064,6 @@ function connectRelay(role, session) {
 
   ws.addEventListener("open", () => {
     if (!isOwnedSocket("open")) return;
-    reconnectAttempts = 0;
     diagLog("INFO", "Relay-WS", `WebSocket OPEN (role=${role}, mode=${relayMode}, session=${session}, gen=${gen})`, true);
     if (relayMode === "v2") {
       if (role === "host") {
@@ -1065,6 +1076,7 @@ function connectRelay(role, session) {
         streamStatus.textContent = "Authenticating with relay...";
       }
     } else {
+      reconnectAttempts = 0;
       relayAuthenticated = true;
       if (role === "host") {
         statusEl.textContent = `Hosting. Session ID: ${session} — Waiting for controller...`;
@@ -1083,7 +1095,7 @@ function connectRelay(role, session) {
   ws.addEventListener("close", (ev) => {
     if (!isOwnedSocket("close")) return;
     diagLog("WARN", "Relay-WS", `WebSocket CLOSED (role=${role}, session=${session}, code=${ev?.code}, reason=${ev?.reason || ""})`, true);
-    handleRelayClose(role, session, ws, gen);
+    handleRelayClose(role, session, ws, gen, ev?.code, ev?.reason || "");
   });
   ws.addEventListener("error", () => {
     if (!isOwnedSocket("error")) return;
@@ -1091,7 +1103,13 @@ function connectRelay(role, session) {
   });
 }
 
-function handleRelayClose(role, session, closedWs = null, closedGen = null) {
+function computeReconnectDelayMs(attempt) {
+  const base = Math.min(1000 * Math.pow(2, Math.max(0, attempt - 1)), 30000);
+  const jitter = Math.round(base * (Math.random() * 0.25));
+  return base + jitter;
+}
+
+function handleRelayClose(role, session, closedWs = null, closedGen = null, closeCode = 0, closeReason = "") {
   if (
     (closedWs && (closedWs._guptStale || closedWs !== relay)) ||
     (closedGen !== null && closedGen !== relayGeneration) ||
@@ -1135,13 +1153,34 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null) {
     return;
   }
 
+  // Permanent server rejection (1008 = invalid/expired session, auth failure, disabled route): do NOT retry
+  if (closeCode === 1008) {
+    diagLog("WARN", "Relay-WS", `Permanent relay close (${closeCode}: ${closeReason || "invalid/expired session"}); stopping reconnect retries`, true);
+    if (webrtcPc) {
+      cleanupWebRtcPeerConnection("relay-permanent-close");
+    }
+    if (role === "host") {
+      hostApproved = false;
+      hostApprovalPending = false;
+      approvedClientToken = "";
+      pendingClientToken = "";
+      if (hostApprovalModal) hostApprovalModal.hidden = true;
+      stopHostStreaming();
+      statusEl.textContent = `Session expired or rejected (${closeReason || "1008"}). Start Host again for a new session.`;
+    } else {
+      streamStatus.textContent = `Session expired or rejected (${closeReason || "1008"}).`;
+      statusEl.textContent = "Session expired or invalid. Enter a new Session ID.";
+    }
+    return;
+  }
+
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   reconnectAttempts += 1;
-  // Session persistence: keep reconnecting indefinitely so sessions survive Wi-Fi blips during interviews
-  const delay = Math.min(1000 + (reconnectAttempts % 10) * 300, 3000);
+  // Session persistence: exponential backoff with jitter (1s -> 30s cap + 0-25% jitter)
+  const delay = computeReconnectDelayMs(reconnectAttempts);
   if (role === "host") {
     statusEl.textContent = `Relay connection lost. Reconnecting in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})...`;
   } else {
@@ -1218,6 +1257,7 @@ function handleClientMessage(event) {
       const parsed = JSON.parse(event.data);
       if (parsed.type === "relay_auth_ok") {
         relayAuthenticated = true;
+        reconnectAttempts = 0;
         relay?.send(encodeConnectRequest(activeSessionId, clientInstanceToken));
         streamStatus.textContent = "Waiting for host approval...";
       } else if (parsed.type === "error") {
@@ -1402,6 +1442,7 @@ function handleHostMessage(event) {
       const parsed = JSON.parse(event.data);
       if (parsed.type === "relay_auth_ok") {
         relayAuthenticated = true;
+        reconnectAttempts = 0;
         statusMsg.textContent = `Hosting. Session ID: ${activeSessionId} — Waiting for controller...`;
       }
     } catch (e) { }
@@ -1779,7 +1820,10 @@ function disconnect(reason = "") {
   pendingClientToken = "";
   relayAuthenticated = false;
   if (hostApprovalModal) hostApprovalModal.hidden = true;
-  clearTimeout(reconnectTimer);
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   reconnectAttempts = 0;
 
   // 1. Notify host/peer that we are intentionally disconnecting
