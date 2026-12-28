@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(GuptRemoteDesktop LANGUAGES CXX)
+include(CTest)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +26,8 @@ set(CORE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(Gupt WIN32
     Launcher/main.cpp
     Shared/Protocol.h
+    Shared/RecordingAudio.h
+    Core/Network/WinHttpRelay.h
     Core/Capture/ScreenCapturer.h
     Core/Capture/ScreenCapturer.cpp
     Core/Input/InputInjector.h
@@ -75,3 +78,10 @@ set_property(TARGET ClientViewer PROPERTY FOLDER "Applications")
 
 # Primary startup project is now the unified launcher
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT Gupt)
+
+if(BUILD_TESTING)
+    add_executable(GuptRecordingAudioTests Tests/GuptRecordingAudioTests.cpp)
+    target_include_directories(GuptRecordingAudioTests PRIVATE ${CORE_INCLUDES})
+    add_dependencies(Gupt GuptRecordingAudioTests)
+    add_test(NAME gupt_recording_audio COMMAND GuptRecordingAudioTests)
+endif()

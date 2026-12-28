@@ -21,6 +21,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include "Shared/Protocol.h"
+#include "Shared/RecordingAudio.h"
+#include "Core/Network/WinHttpRelay.h"
+#include <cstdio>
 #include "Core/Network/TcpNetwork.h"
 #include "Core/Input/InputInjector.h"
 #include "Core/Capture/ScreenCapturer.h"
@@ -46,9 +49,17 @@ static bool g_SidebarOpen = false, g_IsFullscreen = false;
 static std::atomic<bool> g_ClipboardSyncEnabled{true};
 static std::atomic<bool> g_HostRecordConsent{false};
 static std::atomic<uint32_t> g_HostRecordId{0};
+static std::atomic<uint64_t> g_HostAudioEpoch{0}, g_HostLeaseTick{0};
+static std::atomic<uint64_t> g_HostAudioSent{0}, g_HostAudioAcked{0}, g_HostAudioDrops{0}, g_HostAudioSendMaxMs{0};
+static std::atomic<uint64_t> g_InputQueuePeak{0};
+static std::atomic<bool> g_ClientAudioCapable{false}, g_ServerAudioCapable{false};
+static std::atomic<uint64_t> g_FrameSendMaxMs{0},g_RecWriteMaxMs{0};
+static std::string g_HostSecret;
 
 static std::mutex g_FrameMutex, g_hostClipMtx, g_EvMtx, g_SendMtx, g_EncMtx;
 static std::vector<uint8_t> g_PendingFrame, g_RawQueue;
+static shared::TimedAudioPacket g_PendingAudio; // at most one unsent audio packet
+static uint64_t g_PendingAudioEpoch=0; // guarded by g_SendMtx
 static uint32_t g_RawW=0, g_RawH=0;
 static uint32_t g_DirtyX=0, g_DirtyY=0, g_DirtyW=0, g_DirtyH=0;
 static bool g_HasDirtyBounds=false;
@@ -72,51 +83,25 @@ static void PowerKeepAwakeLoop() {
     }
 }
 
-class WsRelay {
-public:
-    HINTERNET hSession=NULL, hConnect=NULL, hRequest=NULL, hWS=NULL;
-    std::atomic<bool> connected{false};
-    std::mutex mtx;
-    bool Open(std::string host, int port, std::string path, bool secure) {
-        if(connected) Close();
-        hSession = WinHttpOpen(L"Gupt/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if(!hSession) return false;
-        std::wstring wHost(host.begin(), host.end());
-        hConnect = WinHttpConnect(hSession, wHost.c_str(), port, 0);
-        if(!hConnect) return false;
-        DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
-        std::wstring wPath(path.begin(), path.end());
-        hRequest = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
-        if (WinHttpSendRequest(hRequest, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(hRequest, NULL)) {
-            hWS = WinHttpWebSocketCompleteUpgrade(hRequest, NULL);
-            WinHttpCloseHandle(hRequest); hRequest = NULL;
-            if(hWS) { connected = true; return true; }
-        }
-        return false;
-    }
-    void Close() { if(hWS) WinHttpWebSocketClose(hWS, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0); if(hWS) WinHttpCloseHandle(hWS); if(hConnect) WinHttpCloseHandle(hConnect); if(hSession) WinHttpCloseHandle(hSession); hWS=NULL; hConnect=NULL; hSession=NULL; connected=false; }
-    bool Send(const void* data, uint32_t len) { 
-        if(!connected) return false;
-        std::lock_guard<std::mutex> lk(mtx); 
-        DWORD r = WinHttpWebSocketSend(hWS, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, (void*)data, len);
-        if(r != 0) connected = false;
-        return r == 0;
-    }
-    std::vector<uint8_t> Recv() {
-        if(!connected) return {};
-        std::vector<uint8_t> buf, frag(64*1024);
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE type; DWORD read;
-        do { 
-            DWORD r; r = WinHttpWebSocketReceive(hWS, frag.data(), (DWORD)frag.size(), &read, &type);
-            if(r != 0 || type==WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) { connected=false; return {}; }
-            buf.insert(buf.end(), frag.begin(), frag.begin()+read);
-        } while(type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE);
-        return buf;
-    }
-};
+using core::network::WsRelay;
+using core::network::JsonString;
+using core::network::IsHex;
 static gupt::core::network::TcpClient g_Client;
 static WsRelay g_Relay;
+static bool HostAudioAllowed(uint32_t id,uint64_t epoch) {
+    const auto now=GetTickCount64(), lease=g_HostLeaseTick.load();
+    return id && epoch && g_SessionActive && g_UsingRelay && g_Relay.authenticated && g_ServerAudioCapable &&
+           g_HostRecordConsent && g_HostRecordId==id && g_HostAudioEpoch==epoch && lease && now>=lease && now-lease<6000;
+}
+static void ResetHostAudioQueue() {
+    g_HostAudioEpoch=0;
+    std::lock_guard<std::mutex> lock(g_SendMtx); g_PendingAudio={}; g_PendingAudioEpoch=0;
+}
+static bool OpenSessionRelay(bool host,const std::string& session) {
+    if(g_ServerAudioCapable && g_Relay.OpenV2(g_SignalingHost,g_SignalingPort,host?"host":"client",session,host?g_HostSecret:std::string{})) return true;
+    // Legacy screen-sharing compatibility only. Host audio never uses this path.
+    return g_Relay.Open(g_SignalingHost,g_SignalingPort,std::string("/relay?role=")+(host?"host":"client")+"&session="+session,g_SignalingPort==443);
+}
 
 static void PushOutbound(std::vector<uint8_t> f, bool isUrgent) {
     {
@@ -162,7 +147,7 @@ static void HostEncoderLoop(gupt::core::capture::ScreenCapturer* capturer) {
                     int quality = videoLike ? 72 : 88;
                     bool force444 = !videoLike;
                     if(capturer->CaptureRegionJpeg(raw, w, h, minX, minY, tw, th, jpg, quality, force444)){
-                        PushOutbound(gupt::shared::SerializeFrame({0, w, h, tw, th, minX, minY, 32, (tw < w || th < h), 0}, jpg), false);
+                        PushOutbound(gupt::shared::SerializeFrame({0, w, h, tw, th, minX, minY, 32, (tw < w || th < h), GetTickCount64()}, jpg), false);
                     }
                 }
             }
@@ -176,17 +161,40 @@ static void HostDeliveryLoop(gupt::core::network::TcpServer* srv) {
         std::vector<uint8_t> frame;
         {
             std::unique_lock<std::mutex> lk(g_SendMtx);
-            g_SendCv.wait(lk, []{ return !g_SendQueue.empty() || !g_PendingFrame.empty(); });
+            g_SendCv.wait(lk, []{ return !g_SendQueue.empty() || !g_PendingFrame.empty() || g_PendingAudio.header.frames; });
             cmds = std::move(g_SendQueue); g_SendQueue.clear();
             frame = std::move(g_PendingFrame); g_PendingFrame.clear();
         }
         for(auto& c : cmds) {
+            if(c.size()>=sizeof(shared::MessageHeader) && (c[0]==static_cast<uint8_t>(shared::MessageType::RecordingAudioGrant) || c[0]==static_cast<uint8_t>(shared::MessageType::RecordingPermission))) {
+                if(c.size()>=sizeof(shared::MessageHeader)+sizeof(uint32_t)) {uint32_t id=0; memcpy(&id,c.data()+sizeof(shared::MessageHeader),sizeof(id));
+                    bool positive=c[0]==static_cast<uint8_t>(shared::MessageType::RecordingAudioGrant) || (c.size()==sizeof(shared::MessageHeader)+sizeof(shared::RecordingPermission) && c.back()==1);
+                    if(positive && (!g_HostRecordConsent || g_HostRecordId!=id)) continue;
+                }
+            }
             if(g_SessionActive && !g_UsingRelay && srv->IsClientConnected()) srv->SendRaw(c);
             else if(g_SessionActive && g_UsingRelay && g_Relay.connected) g_Relay.Send(c.data(), (uint32_t)c.size());
         }
         if(!frame.empty()) {
             if(g_SessionActive && !g_UsingRelay && srv->IsClientConnected()) srv->SendRaw(frame);
-            else if(g_SessionActive && g_UsingRelay && g_Relay.connected) g_Relay.Send(frame.data(), (uint32_t)frame.size());
+            else if(g_SessionActive && g_UsingRelay && g_Relay.connected) {const auto start=GetTickCount64();g_Relay.Send(frame.data(), static_cast<uint32_t>(frame.size()));const auto ms=GetTickCount64()-start; if(ms>g_FrameSendMaxMs)g_FrameSendMaxMs=ms;}
+        }
+        // Control and pending screen frames always go first. Do not wait for audio.
+        shared::TimedAudioPacket packet; uint64_t epoch=0;
+        {std::lock_guard<std::mutex> lk(g_SendMtx); if(g_SendQueue.empty()) {packet=std::move(g_PendingAudio); g_PendingAudio={}; epoch=g_PendingAudioEpoch; g_PendingAudioEpoch=0;}}
+        if(packet.header.frames && HostAudioAllowed(packet.header.id,epoch)) {
+            const auto sent=g_HostAudioSent.load(), acked=g_HostAudioAcked.load();
+            if(shared::CanSendRecordingAudio(sent,acked)) {
+                packet.header.sequence=sent+1;
+                auto bytes=shared::SerializeRecordingAudio(packet);
+                uint64_t start=GetTickCount64();
+                bool ok=!bytes.empty() && g_Relay.SendChecked(bytes.data(),static_cast<uint32_t>(bytes.size()),[&]{
+                    if(!HostAudioAllowed(packet.header.id,epoch)) return false;
+                    g_HostAudioSent=packet.header.sequence; return true;
+                });
+                if(ok) {auto ms=GetTickCount64()-start; auto old=g_HostAudioSendMaxMs.load(); if(ms>old) g_HostAudioSendMaxMs=ms;}
+                else ++g_HostAudioDrops;
+            } else ++g_HostAudioDrops;
         }
     }
 }
@@ -208,12 +216,18 @@ static RECT g_RecToggleRect = {0,0,0,0};
 static std::atomic<uint32_t> g_RecRequestId{0};
 static std::atomic<uint64_t> g_RecApprovedAt{0};
 static std::atomic<bool> g_RecDenied{false};
+static std::atomic<bool> g_RecHasAudio{false}, g_RecAudioFallback{false};
+static std::mutex g_RecAudioMutex;
+static shared::RecordingAudioBuffer g_RecAudioBuffer;
+static uint64_t g_RecAudioClientEpoch=0;
+static uint32_t g_RecAudioGrantId=0;
+static void ClearClientAudio() {std::lock_guard<std::mutex> lock(g_RecAudioMutex); g_RecAudioBuffer.Reset(); g_RecAudioGrantId=0; g_RecAudioClientEpoch=0;}
 static uint64_t g_PaintedSeq = UINT64_MAX;
 static const UINT WM_GUPT_TITLE = WM_APP + 32;
 static std::mutex g_WindowTitleMutex;
 static std::string g_WindowTitle;
 static void PostTitle(HWND hwnd, const char* title) { {std::lock_guard<std::mutex> lock(g_WindowTitleMutex); g_WindowTitle = title;} PostMessage(hwnd, WM_GUPT_TITLE, 0, 0); }
-static void ResetRecordingOnDisconnect() { g_RecEnabled=false; g_RecApprovedAt=0; g_RecRequestId=0; { std::lock_guard<std::mutex> lock(g_EvMtx); g_EvQueue.clear(); } std::lock_guard<std::mutex> lk(g_FrameMutex); g_LatestFrame.clear(); ++g_FrameSeq; }
+static void ResetRecordingOnDisconnect() { g_ClientAudioCapable=false; ClearClientAudio(); g_RecEnabled=false; g_RecApprovedAt=0; g_RecRequestId=0; { std::lock_guard<std::mutex> lock(g_EvMtx); g_EvQueue.clear(); } std::lock_guard<std::mutex> lk(g_FrameMutex); g_LatestFrame.clear(); ++g_FrameSeq; }
 static void ReceiveRecordingPermission(const std::vector<uint8_t>& p) { if(p.size()!=sizeof(shared::RecordingPermission)) return; shared::RecordingPermission reply{}; memcpy(&reply,p.data(),sizeof(reply)); if(g_RecEnabled && reply.id && reply.id==g_RecRequestId) { if(reply.allowed==1) g_RecApprovedAt=GetTickCount64(); else {g_RecDenied=true; g_RecApprovedAt=0; g_RecEnabled=false;} } }
 static bool IsMovePacket(const std::vector<uint8_t>& msg) { if(msg.size()!=sizeof(shared::MessageHeader)+sizeof(shared::MouseEvent) || msg[0]!=static_cast<uint8_t>(shared::MessageType::MouseEvent)) return false; shared::MouseEvent p{}; memcpy(&p,msg.data()+sizeof(shared::MessageHeader),sizeof(p)); return p.buttonId==255 && p.wheelDelta==0; }
 
@@ -221,18 +235,44 @@ static void PushEv(std::vector<uint8_t> m) {
     { 
         std::lock_guard<std::mutex> lk(g_EvMtx); 
         if(m.size()==1 && m[0]==0xFF){ g_EvQueue.insert(g_EvQueue.begin(), std::move(m)); }
-        else if(IsMovePacket(m) && !g_EvQueue.empty() && IsMovePacket(g_EvQueue.back())) { g_EvQueue.back()=std::move(m); } else { g_EvQueue.push_back(std::move(m)); }
+        else if(IsMovePacket(m) && !g_EvQueue.empty() && IsMovePacket(g_EvQueue.back())) { g_EvQueue.back()=std::move(m); } else {
+            // Coalesce low-priority audio credit packets; never coalesce button/key events.
+            if(!m.empty() && m[0]==static_cast<uint8_t>(shared::MessageType::RecordingAudioAck)) {
+                auto old=std::find_if(g_EvQueue.begin(),g_EvQueue.end(),[](const auto& p){return !p.empty() && p[0]==static_cast<uint8_t>(shared::MessageType::RecordingAudioAck);});
+                if(old!=g_EvQueue.end()) *old=std::move(m); else g_EvQueue.push_back(std::move(m));
+            } else g_EvQueue.push_back(std::move(m));
+        }
+        auto peak=g_InputQueuePeak.load(); if(g_EvQueue.size()>peak) g_InputQueuePeak=g_EvQueue.size();
     }
     g_EvCv.notify_one();
 }
 
+static bool IsInputPacket(const std::vector<uint8_t>& p) {return !p.empty() && (p[0]==static_cast<uint8_t>(shared::MessageType::MouseEvent) || p[0]==static_cast<uint8_t>(shared::MessageType::KeyboardEvent));}
+static void ReceiveRecordingAudio(shared::MessageType type,const std::vector<uint8_t>& p) {
+    if(!g_IsConnected || !g_RecEnabled || !g_ClientAudioCapable || g_RecAudioFallback || !g_Relay.authenticated) return;
+    if(type==shared::MessageType::RecordingAudioGrant && p.size()==sizeof(shared::RecordingAudioGrant)) {
+        shared::RecordingAudioGrant grant{}; memcpy(&grant,p.data(),sizeof(grant));
+        if(!grant.id || !grant.hostEpochMs || grant.id!=g_RecRequestId) return;
+        std::lock_guard<std::mutex> lock(g_RecAudioMutex);
+        if(g_RecAudioGrantId!=grant.id) {g_RecAudioBuffer.Reset();g_RecAudioGrantId=grant.id;g_RecAudioClientEpoch=GetTickCount64();}
+    } else if(type==shared::MessageType::RecordingAudioData) {
+        shared::TimedAudioPacket packet;
+        if(!shared::ParseRecordingAudio(p,packet) || packet.header.id!=g_RecRequestId) return;
+        const auto id=packet.header.id; const auto seq=packet.header.sequence;
+        {std::lock_guard<std::mutex> lock(g_RecAudioMutex); if(g_RecAudioGrantId!=id) return; g_RecAudioBuffer.Push(std::move(packet));}
+        // Credit measures actual receiver progress; queued PCM never blocks input.
+        PushEv(shared::SerializeMessage(shared::MessageType::RecordingAudioAck,shared::RecordingAudioAck{id,seq}));
+    }
+}
 static void EvSenderLoop() {
     while(true) {
         std::vector<uint8_t> m;
         {
             std::unique_lock<std::mutex> lk(g_EvMtx);
             g_EvCv.wait(lk, []{ return !g_EvQueue.empty(); });
-            m = std::move(g_EvQueue.front()); g_EvQueue.erase(g_EvQueue.begin());
+            auto selected=std::find_if(g_EvQueue.begin(),g_EvQueue.end(),IsInputPacket);
+            if(selected==g_EvQueue.end()) selected=g_EvQueue.begin();
+            m=std::move(*selected); g_EvQueue.erase(selected);
         }
         if(g_IsConnected) {
             if(g_UsingRelay) g_Relay.Send(m.data(), (uint32_t)m.size()); else g_Client.SendRaw(m);
@@ -243,6 +283,7 @@ static void EvSenderLoop() {
 static std::string HttpGet(const std::string& path) {
     std::string res; HINTERNET hS = WinHttpOpen(L"Gupt/1.0", 0, 0, 0, 0);
     if(hS){
+        WinHttpSetTimeouts(hS,5000,5000,5000,5000);
         std::wstring wH(g_SignalingHost.begin(), g_SignalingHost.end()), wP(path.begin(), path.end());
         HINTERNET hC = WinHttpConnect(hS, wH.c_str(), g_SignalingPort, 0);
         HINTERNET hR = WinHttpOpenRequest(hC, L"GET", wP.c_str(), 0, 0, 0, g_SignalingPort==443?WINHTTP_FLAG_SECURE:0);
@@ -305,10 +346,10 @@ static LRESULT CALLBACK RecBannerProc(HWND hw, UINT m, WPARAM w, LPARAM l) {
         EndPaint(hw, &ps); return 0;
     }
     case WM_TIMER: // hide if the client stops refreshing the notice (e.g. it crashed or disconnected)
-        if(IsWindowVisible(hw) && GetTickCount64() - g_RecNoticeTick > 6000) { g_HostRecordConsent=false; g_HostRecordId=0; ShowWindow(hw, SW_HIDE); }
+        if(IsWindowVisible(hw) && GetTickCount64() - g_RecNoticeTick > 6000) { g_HostRecordConsent=false; g_HostRecordId=0; ResetHostAudioQueue(); ShowWindow(hw, SW_HIDE); }
         return 0;
     case WM_LBUTTONDOWN:
-        g_HostRecordConsent=false; g_HostRecordId=0; ShowWindow(hw, SW_HIDE); return 0;
+        g_HostRecordConsent=false; g_HostRecordId=0; ResetHostAudioQueue(); ShowWindow(hw, SW_HIDE); return 0;
     case WM_APP + 1:
         if(w && g_HostRecordConsent && g_HostRecordId) SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         else ShowWindow(hw, SW_HIDE);
@@ -328,7 +369,7 @@ static void RecBannerThread() {
     SetLayeredWindowAttributes(hw, 0, 240, LWA_ALPHA);
     SetTimer(hw, 1, 1000, NULL);
     HWND tooltip=CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP|TTS_ALWAYSTIP, CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT, hw,nullptr,wc.hInstance,nullptr);
-    if(tooltip) { static wchar_t desc[]=L"Recording active - click to stop and revoke permission"; TOOLINFOW tool={sizeof(TOOLINFOW)}; tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS; tool.hwnd=hw; tool.uId=reinterpret_cast<UINT_PTR>(hw); tool.lpszText=desc; SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool)); }
+    if(tooltip) { static wchar_t desc[]=L"Recording active - click to stop screen and audio recording"; TOOLINFOW tool={sizeof(TOOLINFOW)}; tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS; tool.hwnd=hw; tool.uId=reinterpret_cast<UINT_PTR>(hw); tool.lpszText=desc; SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool)); }
     g_hRecBanner = hw;
     MSG msg; while(GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
 }
@@ -338,52 +379,109 @@ static void ShowRecordingNotice(bool on) {
     if(HWND banner=g_hRecBanner.load()) PostMessage(banner, WM_APP + 1, on ? 1 : 0, 0);
 }
 
-static void ResetHostRecording() { g_HostRecordConsent=false; g_HostRecordId=0; ShowRecordingNotice(false); }
+static void ResetHostRecording() { g_HostRecordConsent=false; g_HostRecordId=0; g_HostLeaseTick=0; ResetHostAudioQueue(); ShowRecordingNotice(false); }
 static bool ApproveHostConnection(bool relay) {
     ResetHostRecording();
     g_SessionActive=false;
     {std::lock_guard<std::mutex> lock(g_SendMtx); g_SendQueue.clear(); g_PendingFrame.clear();}
-    int choice=MessageBoxA(NULL, relay ? "Internet client requests access. YES: allow remote access and screen recording saved on the client. NO: remote access only. CANCEL: reject." : "LAN client requests access. YES: allow remote access and screen recording saved on the client. NO: remote access only. CANCEL: reject.", "Gupt - Connection and recording access", MB_YESNOCANCEL|MB_ICONQUESTION|MB_SETFOREGROUND);
+    int choice=MessageBoxA(NULL, relay && g_Relay.authenticated && g_ServerAudioCapable ? "Internet client requests access. YES: allow remote access and recording of your screen, microphone and system audio, saved on the client. NO: remote access only. CANCEL: reject." : relay ? "Internet client requests access. YES: allow remote access and screen recording saved on the client. NO: remote access only. CANCEL: reject." : "LAN client requests access. YES: allow remote access and screen recording saved on the client. NO: remote access only. CANCEL: reject.", "Gupt - Connection and recording access", MB_YESNOCANCEL|MB_ICONQUESTION|MB_SETFOREGROUND);
     if(choice!=IDYES && choice!=IDNO) return false;
     g_UsingRelay=relay; g_HostRecordConsent=choice==IDYES; g_ForceFullScan=true; return true;
 }
-static void HandleHostRecording(const std::vector<uint8_t>& payload, bool relay) {
+static void HandleHostRecording(const std::vector<uint8_t>& payload, bool relay,bool audioRequested=false) {
     if(!g_SessionActive || g_UsingRelay!=relay || payload.size()!=sizeof(shared::RecordingRequest)) return;
     shared::RecordingRequest request{}; memcpy(&request,payload.data(),sizeof(request));
     if(!request.id || request.active>1) return;
-    if(!request.active) {if(g_HostRecordId==request.id) {g_HostRecordId=0; ShowRecordingNotice(false);} return;}
-    bool allowed=g_HostRecordConsent && (g_HostRecordId==0 || g_HostRecordId==request.id);
-    if(allowed) {g_HostRecordId=request.id; ShowRecordingNotice(true);}
-    PushOutbound(shared::SerializeMessage(shared::MessageType::RecordingPermission, shared::RecordingPermission{request.id,static_cast<uint8_t>(allowed)}),true);
+    const uint64_t lease=g_HostLeaseTick.load(); if(g_HostRecordId && lease && GetTickCount64()-lease>=6000) ResetHostRecording();
+    if(!request.active) {
+        if(g_HostRecordId==request.id) {g_HostRecordId=0; g_HostLeaseTick=0; ResetHostAudioQueue(); ShowRecordingNotice(false);}
+        return;
+    }
+    bool allowed=g_HostRecordConsent && g_hRecBanner.load()!=nullptr && (g_HostRecordId==0 || g_HostRecordId==request.id);
+    if(allowed) {
+        const bool newId=g_HostRecordId!=request.id;
+        g_HostRecordId=request.id; g_HostLeaseTick=GetTickCount64(); ShowRecordingNotice(true);
+        if(audioRequested && relay && g_Relay.authenticated && g_ServerAudioCapable && g_HostRecordConsent) {
+            if(newId || !g_HostAudioEpoch) {
+                ResetHostAudioQueue();
+                g_HostAudioSent=0;g_HostAudioAcked=0;g_HostAudioDrops=0;g_HostAudioSendMaxMs=0;
+                g_HostAudioEpoch=GetTickCount64();
+            }
+            const auto epoch=g_HostAudioEpoch.load();
+            if(epoch) PushOutbound(shared::SerializeMessage(shared::MessageType::RecordingAudioGrant,shared::RecordingAudioGrant{request.id,epoch}),true);
+        } else if(g_HostAudioEpoch) ResetHostAudioQueue();
+    }
+    PushOutbound(shared::SerializeMessage(shared::MessageType::RecordingPermission,shared::RecordingPermission{request.id,static_cast<uint8_t>(allowed)}),true);
+}
+static void HandleHostAudioAck(const std::vector<uint8_t>& payload) {
+    if(payload.size()!=sizeof(shared::RecordingAudioAck)) return;
+    shared::RecordingAudioAck ack{}; memcpy(&ack,payload.data(),sizeof(ack));
+    if(HostAudioAllowed(ack.id,g_HostAudioEpoch.load()) && ack.sequence<=g_HostAudioSent && ack.sequence>g_HostAudioAcked) g_HostAudioAcked=ack.sequence;
+}
+static void HostAudioLoop() {
+    core::recording::AudioCapture audio;
+    uint64_t epoch=0,next=0; uint32_t id=0;
+    while(true) {
+        uint32_t wantedId=g_HostRecordId.load(); uint64_t wantedEpoch=g_HostAudioEpoch.load();
+        if(!HostAudioAllowed(wantedId,wantedEpoch)) {
+            if(epoch) {
+                audio.Stop();
+                char line[256]; snprintf(line,sizeof(line),"Gupt Host audio sent=%llu ack=%llu dropped=%llu max_send_ms=%llu\n",
+                    static_cast<unsigned long long>(g_HostAudioSent.load()),static_cast<unsigned long long>(g_HostAudioAcked.load()),static_cast<unsigned long long>(g_HostAudioDrops.load()),static_cast<unsigned long long>(g_HostAudioSendMaxMs.load()));
+                OutputDebugStringA(line); epoch=0; id=0;
+            }
+            Sleep(15); continue;
+        }
+        if(epoch!=wantedEpoch || id!=wantedId) {
+            audio.Stop(); epoch=wantedEpoch; id=wantedId; next=GetTickCount64()+40;
+            audio.Start(true,true,false); // device threads retry independently
+        }
+        auto now=GetTickCount64();
+        if(now<next) {Sleep(static_cast<DWORD>((std::min)(next-now,uint64_t{10}))); continue;}
+        shared::TimedAudioPacket packet;
+        packet.header.id=id;packet.header.frames=shared::kRecordingPacketFrames;
+        packet.header.firstFrame=now>=epoch ? (now-epoch)*48 : 0;
+        if(packet.header.firstFrame>=shared::kRecordingPacketFrames) packet.header.firstFrame-=shared::kRecordingPacketFrames;
+        else packet.header.firstFrame=0;
+        packet.samples.resize(shared::kRecordingPacketFrames*2);
+        audio.Pull(packet.samples.data(),shared::kRecordingPacketFrames);
+        next=now+40;
+        if(!HostAudioAllowed(id,epoch)) continue;
+        // Drain capture even during congestion. Keep no history of dropped samples.
+        const auto sent=g_HostAudioSent.load(), acked=g_HostAudioAcked.load();
+        if(!shared::CanSendRecordingAudio(sent,acked)) {++g_HostAudioDrops; continue;}
+        {std::lock_guard<std::mutex> lock(g_SendMtx);
+            if(HostAudioAllowed(id,epoch)) {
+                if(g_PendingAudio.header.frames) ++g_HostAudioDrops;
+                g_PendingAudio=std::move(packet); g_PendingAudioEpoch=epoch;
+            }
+        }
+        g_SendCv.notify_one();
+    }
 }
 static void RunHostMode() {
     std::thread(PowerKeepAwakeLoop).detach();
     std::thread(RecBannerThread).detach();
 
     core::input::InputInjector injector;
-    std::string json = HttpGet("/register");
-    size_t pos = json.find("sessionId\":\"");
-    if(pos != std::string::npos){
-        g_CurrentSessionId = json.substr(pos + 12);
-        size_t end = g_CurrentSessionId.find("\"");
-        if(end != std::string::npos) g_CurrentSessionId = g_CurrentSessionId.substr(0, end);
-    } else g_CurrentSessionId = "ERROR";
-
-    std::string rPath = "/relay?role=host&session=" + g_CurrentSessionId;
-    g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort==443);
+    g_ServerAudioCapable=JsonString(HttpGet("/health"),"recordingAudio")=="pcm-v1";
+    std::string json=HttpGet("/register");
+    g_CurrentSessionId=JsonString(json,"sessionId");g_HostSecret=JsonString(json,"hostSecret");
+    if(!IsHex(g_CurrentSessionId,8)) g_CurrentSessionId="ERROR";
+    if(g_CurrentSessionId!="ERROR") OpenSessionRelay(true,g_CurrentSessionId);
 
     WNDCLASSEXA hwc={sizeof(WNDCLASSEXA)}; hwc.lpfnWndProc=[](HWND hw,UINT m,WPARAM w,LPARAM l)->LRESULT{
-        if(m==WM_CLIPBOARDUPDATE){ std::string c=GetClipboardText(); if(!c.empty() && c!=g_lastFromClient){ {std::lock_guard<std::mutex> lk(g_hostClipMtx); if(c==g_lastFromClient)return 0;} auto s=shared::SerializeClipboardText(c); if(g_Relay.connected)g_Relay.Send(s.data(),s.size()); } }
+        if(m==WM_CLIPBOARDUPDATE){ std::string c=GetClipboardText(); if(!c.empty() && c!=g_lastFromClient){ {std::lock_guard<std::mutex> lk(g_hostClipMtx); if(c==g_lastFromClient)return 0;} auto s=shared::SerializeClipboardText(c); if(g_SessionActive && g_UsingRelay && g_Relay.connected) PushOutbound(std::move(s),true); } }
         return DefWindowProcA(hw,m,w,l);
     }; hwc.lpszClassName="GuptH"; hwc.hInstance=GetModuleHandle(NULL); RegisterClassExA(&hwc);
     HWND hHidden=CreateWindowExA(0,"GuptH",0,0,0,0,0,0,HWND_MESSAGE,0,0,0);
     AddClipboardFormatListener(hHidden);
 
-    std::thread([rPath, &injector]() {
+    std::thread([&injector]() {
         while (true) {
             if(!g_Relay.connected) {
                 if(g_UsingRelay) {g_SessionActive=false; ResetHostRecording();}
-                g_Relay.Open(g_SignalingHost, g_SignalingPort, rPath, g_SignalingPort==443);
+                if(g_CurrentSessionId!="ERROR") OpenSessionRelay(true,g_CurrentSessionId);
                 if(!g_Relay.connected) { Sleep(1000); continue; }
             }
             auto d = g_Relay.Recv(); if(d.empty()){ continue; }
@@ -393,7 +491,7 @@ static void RunHostMode() {
                 if(t == shared::MessageType::ConnectRequest && p.size()==sizeof(shared::ConnectRequest)) {
                     if(g_SessionActive && !g_UsingRelay) continue;
                     bool accepted=ApproveHostConnection(true);
-                    shared::ConnectResponse res={accepted, ""}; auto f=shared::SerializeMessage(shared::MessageType::ConnectResponse,res);
+                    shared::ConnectResponse res={accepted, ""}; if(accepted && g_Relay.authenticated && g_ServerAudioCapable && g_HostRecordConsent) strcpy_s(res.reason,"GUPT_AUDIO_V1"); auto f=shared::SerializeMessage(shared::MessageType::ConnectResponse,res);
                     if(g_Relay.Send(f.data(),static_cast<uint32_t>(f.size())) && accepted) g_SessionActive=true; else ResetHostRecording();
                 }
                 else if(t==shared::MessageType::Disconnect && g_UsingRelay) {g_SessionActive=false; ResetHostRecording();}
@@ -401,6 +499,8 @@ static void RunHostMode() {
                 else if(t==shared::MessageType::MouseEvent && p.size()==sizeof(shared::MouseEvent)) { injector.IngestMouseEvent(*reinterpret_cast<const shared::MouseEvent*>(p.data())); }
                 else if(t==shared::MessageType::KeyboardEvent && p.size()==sizeof(shared::KeyboardEvent)) { injector.IngestKeyboardEvent(*reinterpret_cast<const shared::KeyboardEvent*>(p.data())); }
                 else if(t==shared::MessageType::RecordingRequest) {HandleHostRecording(p,true);}
+                else if(t==shared::MessageType::RecordingAudioRequest) {HandleHostRecording(p,true,g_Relay.authenticated.load());}
+                else if(t==shared::MessageType::RecordingAudioAck) {HandleHostAudioAck(p);}
                 else if(g_ClipboardSyncEnabled && t == shared::MessageType::ClipboardText){ 
                     std::string s((char*)p.data(),p.size()); {std::lock_guard<std::mutex> lk(g_hostClipMtx); g_lastFromClient=s;} 
                     int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); 
@@ -432,6 +532,7 @@ static void RunHostMode() {
     
     std::thread(HostEncoderLoop, &capturer).detach();
     std::thread(HostDeliveryLoop, &server).detach();
+    std::thread(HostAudioLoop).detach();
     std::thread([](){ while(true){ if(g_SessionActive) PushOutbound(shared::SerializeMessage(shared::MessageType::Heartbeat, uint8_t{0}),true); Sleep(2000); } }).detach();
 
     server.Start();
@@ -512,11 +613,28 @@ static void RecordingLoop() {
     core::recording::ScreenRecorder rec;
     const uint32_t fps=15;
     uint32_t id=0, nextId=static_cast<uint32_t>(GetTickCount64());
-    uint64_t requestStart=0, lastRequest=0, snapSeq=UINT64_MAX;
+    uint64_t requestStart=0, lastRequest=0, snapSeq=UINT64_MAX, audioBase=0;
+    std::vector<int16_t> samples;
+    bool wantsAudio=false;
     std::vector<uint8_t> snap; uint32_t sw=0, sh=0;
-    auto request=[&](bool active) { if(id && g_IsConnected) PushEv(shared::SerializeMessage(shared::MessageType::RecordingRequest,shared::RecordingRequest{id,static_cast<uint8_t>(active)})); };
+    auto request=[&](bool active) { if(id && g_IsConnected) PushEv(shared::SerializeMessage(wantsAudio?shared::MessageType::RecordingAudioRequest:shared::MessageType::RecordingRequest,shared::RecordingRequest{id,static_cast<uint8_t>(active)})); };
+    auto pumpAudio=[&](bool final) {
+        if(!rec.IsActive() || !rec.HasAudio()) return true;
+        const uint64_t elapsed=GetTickCount64()-rec.StartTick();
+        // Short jitter allowance, not a recording duration. Video stays on its existing wall clock.
+        const uint64_t target=(final?elapsed:(elapsed>120?elapsed-120:0))*48;
+        const uint64_t written=rec.AudioFrames();
+        if(target<=written) return true;
+        const uint32_t count=static_cast<uint32_t>((std::min)(target-written,uint64_t{48000}));
+        samples.resize(static_cast<size_t>(count)*2);
+        {std::lock_guard<std::mutex> lock(g_RecAudioMutex);g_RecAudioBuffer.Read(audioBase+written,count,samples.data());}
+        return rec.WriteAudio(samples.data(),count);
+    };
     auto finish=[&]() {
         request(false); g_RecRequestId=0; g_RecApprovedAt=0; id=0;
+        if(rec.IsActive() && rec.HasAudio()) pumpAudio(true);
+        {std::lock_guard<std::mutex> lock(g_RecAudioMutex); char line[256];snprintf(line,sizeof(line),"Gupt recording audio_buffer_drops=%llu input_queue_peak=%llu max_record_write_ms=%llu\n",static_cast<unsigned long long>(g_RecAudioBuffer.Dropped()),static_cast<unsigned long long>(g_InputQueuePeak.load()),static_cast<unsigned long long>(g_RecWriteMaxMs.load()));OutputDebugStringA(line);}
+        ClearClientAudio();g_RecHasAudio=false;
         if(rec.IsActive() && !rec.Stop()) {std::lock_guard<std::mutex> lock(g_RecMtx); g_RecError="Could not finalize: "+rec.LastError();}
         g_RecActive=false; snap.clear(); snapSeq=UINT64_MAX;
     };
@@ -528,7 +646,8 @@ static void RecordingLoop() {
             if(g_RecDenied.exchange(false)) {std::lock_guard<std::mutex> lock(g_RecMtx); g_RecError="Recording denied or stopped by host";}
         } else {
             if(!id) {
-                if(++nextId==0) ++nextId; id=nextId; g_RecRequestId=id; g_RecApprovedAt=0;
+                if(++nextId==0) ++nextId; id=nextId; ClearClientAudio();g_RecAudioFallback=false;g_RecWriteMaxMs=0;g_InputQueuePeak=0;
+                wantsAudio=g_ClientAudioCapable && g_Relay.authenticated; g_RecRequestId=id; g_RecApprovedAt=0;
                 requestStart=now; lastRequest=0;
             }
             if(now-lastRequest>=1500) {request(true); lastRequest=now;}
@@ -542,18 +661,33 @@ static void RecordingLoop() {
                 }
                 if(!snap.empty() && sw && sh && snap.size()>=static_cast<size_t>(sw)*sh*4) {
                     if(rec.IsActive() && ((sw&~1u)!=rec.Width() || (sh&~1u)!=rec.Height())) {
+                        if(rec.HasAudio()) pumpAudio(true);
                         if(!rec.Stop()) {g_RecEnabled=false; std::lock_guard<std::mutex> lock(g_RecMtx); g_RecError="Could not finalize: "+rec.LastError();}
                         g_RecActive=false;
                     }
                     if(!rec.IsActive() && g_RecEnabled) {
                         SYSTEMTIME t; GetLocalTime(&t);
                         wchar_t name[96]; _snwprintf_s(name, _countof(name), _TRUNCATE, L"\\%04u-%02u-%02u %02u-%02u-%02u-%03u.mp4",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds);
-                        g_RecActive=rec.Start(RecordingsDir()+name,sw,sh,fps,false);
-                        if(g_RecActive) g_RecStartTick=GetTickCount64();
+                        const std::wstring path=RecordingsDir()+name;
+                        bool withAudio=false;uint64_t grantAt=0;
+                        {std::lock_guard<std::mutex> lock(g_RecAudioMutex);withAudio=wantsAudio && g_RecAudioGrantId==id;grantAt=g_RecAudioClientEpoch;}
+                        if(wantsAudio && !withAudio) {g_RecAudioFallback=true;wantsAudio=false;request(true);}
+                        if(withAudio && !rec.Start(path,sw,sh,fps,true)) {withAudio=false;g_RecAudioFallback=true;wantsAudio=false; request(true); /* retain screen permission, stop Host audio */}
+                        if(!withAudio) rec.Start(path,sw,sh,fps,false);
+                        g_RecActive=rec.IsActive();g_RecHasAudio=g_RecActive && withAudio;
+                        if(g_RecActive) {g_RecStartTick=rec.StartTick(); audioBase=grantAt && rec.StartTick()>=grantAt ? (rec.StartTick()-grantAt)*48 : 0;}
                         else {g_RecEnabled=false; std::lock_guard<std::mutex> lock(g_RecMtx); g_RecError="Could not start: "+rec.LastError();}
                     }
-                    if(g_RecEnabled && rec.IsActive() && !rec.WriteFrame(snap.data(),sw,sh)) {
-                        g_RecEnabled=false; std::lock_guard<std::mutex> lock(g_RecMtx); g_RecError="Recording stopped: "+rec.LastError();
+                    if(g_RecEnabled && rec.IsActive()) {
+                        const auto begin=GetTickCount64();
+                        if(!rec.WriteFrame(snap.data(),sw,sh)) {g_RecEnabled=false; std::lock_guard<std::mutex> lock(g_RecMtx);g_RecError="Recording stopped: "+rec.LastError();}
+                        else if(!pumpAudio(false)) {
+                            // A broken AAC writer must not affect remote control. Finalize
+                            // the current segment and continue in a new screen-only file.
+                            rec.Stop();g_RecActive=false;g_RecHasAudio=false;g_RecAudioFallback=true;
+                            wantsAudio=false;request(true);lastRequest=GetTickCount64();
+                        }
+                        const auto spent=GetTickCount64()-begin; if(spent>g_RecWriteMaxMs) g_RecWriteMaxMs=spent;
                     }
                 }
             }
@@ -594,13 +728,13 @@ static void DrawRecordingPanel() {
     SetTextColor(dc, sc);
     RECT sr = {x0, 346, x1, 372}; DrawTextW(dc, status.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    RECT audioLabel={x0,382,x1,426}; SetTextColor(dc,CLR_SUBTEXT); DrawTextW(dc,L"Host screen only",-1,&audioLabel,DT_LEFT|DT_WORDBREAK);
+    RECT audioLabel={x0,382,x1,426}; SetTextColor(dc,CLR_SUBTEXT); DrawTextW(dc,g_RecHasAudio?L"Host audio: Automatic":g_RecAudioFallback?L"Host audio unavailable - screen only":g_ClientAudioCapable?L"Host audio: Automatic":L"Host screen only",-1,&audioLabel,DT_LEFT|DT_WORDBREAK);
     SelectObject(dc, of); SetTextColor(dc, CLR_TEXT);
 }
 
 static void HandleRecordingClick(HWND, POINT pt) {
     if(!PtInRect(&g_RecToggleRect,pt)) return;
-    if(g_RecEnabled) {g_RecEnabled=false; return;}
+    if(g_RecEnabled) {g_RecEnabled=false; const auto id=g_RecRequestId.load(); if(id && g_IsConnected) PushEv(shared::SerializeMessage(shared::MessageType::RecordingRequest,shared::RecordingRequest{id,0})); return;}
     if(g_RecActive || !g_IsConnected) return;
     {std::lock_guard<std::mutex> lock(g_RecMtx); g_RecError.clear();}
     g_RecDenied=false; g_RecEnabled=true;
@@ -617,9 +751,11 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 CoInitializeEx(0, COINIT_MULTITHREADED);
                 PostTitle(hWnd, "Gupt - Connecting...");
                 std::string session = g_HostIp;
-                std::string rp="/relay?role=client&session=" + session;
-                std::string actualIp = DecodeIP(session);
-                if(actualIp.empty() || actualIp.find('.') == std::string::npos){
+                g_ServerAudioCapable=JsonString(HttpGet("/health"),"recordingAudio")=="pcm-v1";
+                std::string actualIp;
+                IN_ADDR ip{}; if(InetPtonA(AF_INET,session.c_str(),&ip)==1) actualIp=session;
+                else if(!IsHex(session,8)) actualIp=DecodeIP(session);
+                if(!IsHex(session,8) && (actualIp.empty() || actualIp.find('.') == std::string::npos)){
                     std::string j = HttpGet("/join?id=" + session);
                     size_t pos = j.find("hostIp\":\"");
                     if(pos != std::string::npos){ actualIp = j.substr(pos + 9); size_t end = actualIp.find("\""); if(end != std::string::npos) actualIp = actualIp.substr(0, end); }
@@ -636,12 +772,13 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return;
                     }
 
-                    if(g_Relay.Open(g_SignalingHost, g_SignalingPort, rp, g_SignalingPort==443)){
+                    if(IsHex(session,8) && OpenSessionRelay(false,session)){
                         g_UsingRelay = true; 
                         auto req = MakeConnectRequest();
                         g_Relay.Send(req.data(), (uint32_t)req.size());
                         bool verified=false, denied=false;
-                        while(g_Relay.connected && !verified && !denied) {auto d=g_Relay.Recv(); if(d.empty()) continue; for(auto& m:shared::DeserializeMessages(d)) if(m.first==shared::MessageType::ConnectResponse && m.second.size()==sizeof(shared::ConnectResponse)) {verified=m.second[0]==1; denied=!verified; break;}}
+                        while(g_Relay.connected && !verified && !denied) {auto d=g_Relay.Recv(); if(d.empty()) continue; for(auto& m:shared::DeserializeMessages(d)) if(m.first==shared::MessageType::ConnectResponse && m.second.size()==sizeof(shared::ConnectResponse)) {verified=m.second[0]==1; denied=!verified;
+                            const char marker[]="GUPT_AUDIO_V1"; g_ClientAudioCapable=verified && g_Relay.authenticated && g_ServerAudioCapable && std::memcmp(m.second.data()+1,marker,sizeof(marker))==0; break;}}
                         if(denied) {g_Relay.Close(); PostTitle(hWnd,"Gupt - Connection denied"); return;}
                         if(verified){
                             g_IsConnected = true; PostTitle(hWnd, "Gupt - Connected (Relay)");
@@ -650,7 +787,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 auto d = g_Relay.Recv(); if(d.empty()){ Sleep(5); continue; }
                                 auto msgs = gupt::shared::DeserializeMessages(d);
                                 // Apply deltas in arrival order.
-                                for(int i=0; i<(int)msgs.size(); ++i){ if(msgs[i].first==shared::MessageType::FrameData) { ProcessFrame(msgs[i].second,hWnd); } else if(msgs[i].first==shared::MessageType::Disconnect) {g_IsConnected=false; break;} else if(msgs[i].first==shared::MessageType::RecordingPermission) {ReceiveRecordingPermission(msgs[i].second);} else if(msgs[i].first == gupt::shared::MessageType::ClipboardText){ auto& p = msgs[i].second; std::string s((char*)p.data(),p.size()); g_clientLastFromHost=s; int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } } }
+                                for(int i=0; i<(int)msgs.size(); ++i){ if(msgs[i].first==shared::MessageType::FrameData) { ProcessFrame(msgs[i].second,hWnd); } else if(msgs[i].first==shared::MessageType::Disconnect) {g_IsConnected=false; break;} else if(msgs[i].first==shared::MessageType::RecordingPermission) {ReceiveRecordingPermission(msgs[i].second);} else if(msgs[i].first==shared::MessageType::RecordingAudioGrant || msgs[i].first==shared::MessageType::RecordingAudioData) {ReceiveRecordingAudio(msgs[i].first,msgs[i].second);} else if(msgs[i].first == gupt::shared::MessageType::ClipboardText){ auto& p = msgs[i].second; std::string s((char*)p.data(),p.size()); g_clientLastFromHost=s; int wn=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,0,0); if(wn>0){ HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,wn*sizeof(wchar_t)); wchar_t* d=(wchar_t*)GlobalLock(m); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,d,wn); GlobalUnlock(m); if(OpenClipboard(NULL)){EmptyClipboard();SetClipboardData(CF_UNICODETEXT,m);CloseClipboard();} } } }
                             }
                             g_IsConnected = false; ResetRecordingOnDisconnect();
                             g_Relay.Close(); PostTitle(hWnd,"Gupt - Disconnected. Relaunch to reconnect."); return;

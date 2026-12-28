@@ -1,12 +1,19 @@
-# Phase 1: Windows screen recording and remote control stability
+# Recording validation: screen stability and negotiated Host audio
 
-This branch starts from Windows main and retains its existing transport and build architecture. Both test computers must run the same new build. Use an authorized test session with the host operator present.
+Use matching test builds on two Windows machines and an explicitly authorized session. Host audio is available only when the TLS signaling server advertises `recordingAudio: "pcm-v1"` and enforces v2-only audio dispatch; otherwise this Windows build retains screen-only recording. Current Common server source does not advertise that capability yet. Do not turn on the capability without implementing the server-side relay checks.
 
-- Build the Gupt target in Release and run CTest if tests are available.
-- Test the connection dialog: Yes permits remote access and screen recording; No permits remote access only; Cancel rejects. Verify no file is created for No or Cancel.
-- On an approved session toggle recording on and off several times. Verify distinct playable files under Downloads\\Gupt, recording status, the host red dot, and the dot's click-to-stop behavior. Verify approval expires if replies stop and the client does not automatically resume recording after disconnect.
-- Hold the sidebar open while moving the cursor, clicking, dragging and scrolling. Compare recording on and off. Confirm clicks and releases are not coalesced with pointer movement.
-- Record an idle screen, active screen, and resolution change. Verify files finalize and timestamps progress; test 5, 30, 60 and 90 minutes.
-- Measure CPU, GPU, RAM, frame rate, input-to-display latency, network and disk throughput before and during recording on identical hardware. Record actual results; no performance target is yet verified.
-- Host audio transport is deliberately excluded from this first phase. The audio capture worker's automatic endpoint retry is groundwork only: the client does not capture local microphone/playback to misrepresent it as Host audio.
-- The baseline relay/LAN transport remains unchanged apart from connection handling. Verify session separation, explicit reconnect approval and transport behavior before any production deployment. Authenticated Host audio over TLS and A/V synchronization are follow-up tasks.
+- Yes at the Host prompt allows the disclosed sources, No allows remote access only, Cancel rejects. Verify the Host red dot is visible while recording; click it to revoke and confirm audio capture and recording stop. Reconnect requires fresh approval.
+- Toggle recording repeatedly. Check screen frames, Host voice and Host playback together, and verify Client microphone is not used. Switch defaults and unplug/replug devices; screen and input must keep working. Use a permitted test audio clip.
+- Exercise LAN/legacy and unsupported server configurations: remote control and screen-only recording continue, no audio packet is generated.
+- Exercise mouse and keyboard, sidebar open, fullscreen, dragging and scrolling; compare recording OFF, screen-only, and screen+audio on identical hardware/network.
+- Use arbitrary user-selected recording lengths, including sustained sessions. Check playback, A/V drift against a visible stopwatch/clap, file finalization, CPU/GPU, memory growth, network and disk throughput. No recording-duration cutoff is introduced; the signaling service's existing session policy is independent.
+- Simulate congestion and verify no unbounded audio accumulation. Four unacknowledged audio packets max, one pending Host packet, bounded timestamped client buffer; gaps become silence. PCM bandwidth is approximately 1.536 Mbit/s plus framing. Codec compression and full adaptive video bitrate are not included.
+- Windows debugger OutputDebugString reports Host audio sent/acknowledged/dropped and max send time; Client buffer drops, input queue peak and max recording write time. These are diagnostics, not actual input-to-screen latency. Measure input latency with instrumented observations or a high-frame-rate camera.
+- Host-relative sample indices and a receiver clock anchor approximate audio/video timing. Shared TCP transmission can still encounter head-of-line delay. Actual sync, workload and reliability require native testing.
+
+Build and test:
+```powershell
+cmake -S . -B build-recording-audio -A x64
+cmake --build build-recording-audio --target Gupt --config Release
+ctest --test-dir build-recording-audio -C Release --output-on-failure
+```

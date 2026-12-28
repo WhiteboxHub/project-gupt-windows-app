@@ -20,7 +20,11 @@ enum class MessageType : uint8_t {
     ClipboardImage = 9, // Binary clipboard Image (BMP/DIB) sync
     RecordingState = 10, // Legacy notice only; retained for wire compatibility
     RecordingRequest = 11, // Client requests or renews screen recording, or stops it
-    RecordingPermission = 12 // Host replies with permission for the request ID
+    RecordingPermission = 12, // Host replies with permission for the request ID
+    RecordingAudioRequest = 13, // Same request layout, opt in to negotiated Host audio
+    RecordingAudioGrant = 14, // Host clock origin for this recording
+    RecordingAudioData = 15, // Bounded timestamped PCM packet
+    RecordingAudioAck = 16 // Receiver credit for audio only
 };
 
 #pragma pack(push, 1) // Ensure no padding for raw struct serialization
@@ -74,6 +78,10 @@ struct RecordingNotice {
 
 struct RecordingRequest { uint32_t id; uint8_t active; };
 struct RecordingPermission { uint32_t id; uint8_t allowed; };
+struct RecordingAudioGrant { uint32_t id; uint64_t hostEpochMs; };
+struct RecordingAudioHeader { uint32_t id; uint64_t sequence; uint64_t firstFrame; uint32_t frames; };
+struct RecordingAudioAck { uint32_t id; uint64_t sequence; };
+static_assert(sizeof(RecordingAudioHeader)==24, "Audio header must remain packed");
 static_assert(sizeof(RecordingRequest)==5 && sizeof(RecordingPermission)==5, "Recording packets must remain packed");
 
 #pragma pack(pop)

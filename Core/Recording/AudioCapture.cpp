@@ -138,7 +138,7 @@ struct AudioCapture::Impl {
 AudioCapture::AudioCapture() : m_Impl(new Impl) {}
 AudioCapture::~AudioCapture() { Stop(); delete m_Impl; }
 
-bool AudioCapture::Start(bool microphone, bool systemAudio) {
+bool AudioCapture::Start(bool microphone, bool systemAudio, bool waitForDevices) {
     Stop();
     Impl& d = *m_Impl;
     d.notes.clear();
@@ -149,7 +149,7 @@ bool AudioCapture::Start(bool microphone, bool systemAudio) {
     if (systemAudio) { d.sys.run = true; d.sys.th = std::thread(CaptureThread, &d.sys, true); }
 
     // Wait (briefly) for each source to either start or fail.
-    for (int i = 0; i < 150; ++i) {
+    for (int i = 0; waitForDevices && i < 150; ++i) {
         bool pending = (microphone && d.mic.state == 0) || (systemAudio && d.sys.state == 0);
         if (!pending) break;
         Sleep(20);

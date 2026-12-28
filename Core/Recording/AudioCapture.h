@@ -19,8 +19,8 @@ public:
     AudioCapture& operator=(const AudioCapture&) = delete;
 
     // Starts the requested sources. Returns true if at least one started.
-    // Notes() describes any source that could not be opened.
-    bool Start(bool microphone, bool systemAudio);
+    // Notes() describes initial device status; waitForDevices=false starts retrying workers without waiting.
+    bool Start(bool microphone, bool systemAudio, bool waitForDevices = true);
     void Stop();
     void Flush();                                   // drop anything buffered so far
 
