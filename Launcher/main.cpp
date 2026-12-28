@@ -712,7 +712,7 @@ static AiFallbackMetrics ComputeAiFallbackMetrics(HDC hdc, int px, int py, int p
     m.segY = y0 + m.hdrH;
     m.segH = 40.0f * s;
     m.segPad = 4.0f * s;
-    m.tabW = (m.innerW - m.segPad * 2.0f) / 3.0f;
+    m.tabW = (m.innerW - m.segPad * 2.0f) / 2.0f;
     m.tabH = m.segH - m.segPad * 2.0f;
     m.tabY = m.segY + m.segPad;
 
@@ -830,6 +830,12 @@ static bool CopyUtf8ToClipboard(HWND hWnd, const std::string& utf8) {
 static bool ShouldShowAiChatCards() {
     if (g_AiFallbackTab == 1) return !g_AiMessages.empty() || g_AiBusy.load();
     if (g_AiFallbackTab == 0) return !g_AiTranscriptText.empty();
+    if (g_AiFallbackTab == 2) {
+        if (g_AiBusy.load()) return true;
+        for (const auto& t : g_AiMessages) {
+            if (t.role != "user") return true;
+        }
+    }
     return false;
 }
 
@@ -1954,14 +1960,13 @@ static void DrawSidebarUI(HDC hdc, int winW, int winH) {
         y += 3.0f * s;
 
         struct MenuSpec { int icon; const wchar_t* label; const wchar_t* badge; float badgeW; bool neutral; };
-        const MenuSpec items[4] = {
+        const MenuSpec items[3] = {
             { 4, L"Screenshot",      L"Ctrl+Shift+S", 86.0f * s, true  },
-            { 5, L"Live Transcript", L"3 Qs",         48.0f * s, false },
-            { 6, L"AI Agent",        L"Ready",        54.0f * s, false },
-            { 7, L"Chat",            L"3 new",        54.0f * s, false },
+            { 5, L"Live Transcript", L"",             0.0f,      false },
+            { 6, L"AI Agent",        L"",             0.0f,      false },
         };
         const float rowH = 37.0f * s;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 3; ++i) {
             g_SbMenuRects[i] = ToRect(sx + 8.0f * s, y, sw - 16.0f * s, rowH);
             bool hov = (g_SbHover == SB_HOVER_MENU0 + i);
             bool act = (g_SbActiveMenu == i);
@@ -1975,18 +1980,21 @@ static void DrawSidebarUI(HDC hdc, int winW, int winH) {
             DrawTextGdip(g, items[i].label, sx + 45.0f * s, y, sw - 62.0f * s - items[i].badgeW, rowH,
                          fRow, Gdiplus::Color(255, 15, 23, 42), Gdiplus::StringAlignmentNear);
 
-            float badgeH = 23.0f * s;
-            float bx = sx + sw - pad - items[i].badgeW;
-            float by = y + (rowH - badgeH) * 0.5f;
-            float br = items[i].neutral ? (6.0f * s) : (badgeH * 0.5f);
-            Gdiplus::Color bFill = items[i].neutral ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 238, 242, 255);
-            Gdiplus::Color bBrd  = items[i].neutral ? Gdiplus::Color(255, 203, 213, 225) : Gdiplus::Color(255, 199, 210, 254);
-            Gdiplus::Color bTxt  = items[i].neutral ? Gdiplus::Color(255, 51, 65, 85)    : Gdiplus::Color(255, 79, 70, 229);
-            FillRoundRectGdip(g, bx, by, items[i].badgeW, badgeH, br, bFill, bBrd, 1.0f);
-            DrawTextGdip(g, items[i].badge, bx, by, items[i].badgeW, badgeH,
-                         items[i].neutral ? fSub : fBadge, bTxt, Gdiplus::StringAlignmentCenter);
+            if (items[i].badge && items[i].badge[0] != L'\0' && items[i].badgeW > 0.0f) {
+                float badgeH = 23.0f * s;
+                float bx = sx + sw - pad - items[i].badgeW;
+                float by = y + (rowH - badgeH) * 0.5f;
+                float br = items[i].neutral ? (6.0f * s) : (badgeH * 0.5f);
+                Gdiplus::Color bFill = items[i].neutral ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 238, 242, 255);
+                Gdiplus::Color bBrd  = items[i].neutral ? Gdiplus::Color(255, 203, 213, 225) : Gdiplus::Color(255, 199, 210, 254);
+                Gdiplus::Color bTxt  = items[i].neutral ? Gdiplus::Color(255, 51, 65, 85)    : Gdiplus::Color(255, 79, 70, 229);
+                FillRoundRectGdip(g, bx, by, items[i].badgeW, badgeH, br, bFill, bBrd, 1.0f);
+                DrawTextGdip(g, items[i].badge, bx, by, items[i].badgeW, badgeH,
+                             items[i].neutral ? fSub : fBadge, bTxt, Gdiplus::StringAlignmentCenter);
+            }
             y += rowH;
         }
+        g_SbMenuRects[3] = {0,0,0,0};
         y += 6.0f * s;
     } else {
         g_RecToggleRect = g_RecAudioRect = {0,0,0,0};
@@ -2128,6 +2136,17 @@ static void TakeRemoteScreenshot(HWND hWnd) {
         } else {
             GlobalFree(hMem);
         }
+    }
+
+    // Also attach the captured screenshot to the AI prompt box immediately so users don't need to copy/paste it.
+    std::vector<uint8_t> aiJpeg;
+    std::string aiJpegErr;
+    if (gupt::core::capture::ScreenshotService::EncodeBgra32(pixels, w, h, "jpeg", 82, aiJpeg, aiJpegErr) && !aiJpeg.empty()) {
+        g_AiAttachedJpeg = std::move(aiJpeg);
+        g_AiAttachedW = w;
+        g_AiAttachedH = h;
+        g_AiStatusIsError = false;
+        g_AiLastStatus = "Screenshot attached — type question or press Send";
     }
 
     g_ShotToastOk = saved;
@@ -2738,7 +2757,8 @@ static void DrawAiAssistantFallbackUI(HDC hdc, int px, int py, int pw, int ph,
                       Gdiplus::Color(255, 248, 250, 252), Gdiplus::Color(255, 226, 232, 240), 1.0f);
     DrawSidebarVectorIcon(g, 11, colX + btnColW * 0.5f, y0 + hdrH * 0.5f, Gdiplus::Color(255, 71, 85, 105), 0.92f * s);
 
-    // ── Segmented Tabs (Transcript | AI Agent | Chat 3) ─────────────────────
+    // ── Segmented Tabs (Transcript | AI Agent) ──────────────────────────────
+    if (g_AiFallbackTab == 2) g_AiFallbackTab = 1;
     float y = m.segY;
     const float segH = m.segH;
     const float segPad = m.segPad;
@@ -2747,8 +2767,8 @@ static void DrawAiAssistantFallbackUI(HDC hdc, int px, int py, int pw, int ph,
     const float tabW = m.tabW;
     const float tabH = m.tabH;
     const float tabY = m.tabY;
-    const wchar_t* tabLabels[3] = { L"Transcript", L"AI Agent", L"Chat" };
-    for (int i = 0; i < 3; ++i) {
+    const wchar_t* tabLabels[2] = { L"Transcript", L"AI Agent" };
+    for (int i = 0; i < 2; ++i) {
         float tx = x0 + pad + segPad + i * tabW;
         g_AiTabRects[i] = ToRect(tx, tabY, tabW, tabH);
         bool active = (g_AiFallbackTab == i);
@@ -2756,22 +2776,11 @@ static void DrawAiAssistantFallbackUI(HDC hdc, int px, int py, int pw, int ph,
             FillRoundRectGdip(g, tx, tabY, tabW, tabH, 7.0f * s,
                               Gdiplus::Color(255, 255, 255, 255), Gdiplus::Color(255, 226, 232, 240), 1.0f);
         }
-        if (i == 2) {
-            float badgeSz = 18.0f * s;
-            DrawTextGdip(g, tabLabels[i], tx, tabY, tabW - badgeSz - 6.0f * s, tabH,
-                         fMed, active ? Gdiplus::Color(255, 15, 23, 42) : Gdiplus::Color(255, 71, 85, 105),
-                         Gdiplus::StringAlignmentCenter);
-            float bx = tx + tabW * 0.5f + 16.0f * s;
-            float by = tabY + (tabH - badgeSz) * 0.5f;
-            FillRoundRectGdip(g, bx, by, badgeSz, badgeSz, badgeSz * 0.5f,
-                              Gdiplus::Color(255, 79, 70, 229), Gdiplus::Color(0,0,0,0), 0.0f);
-            DrawTextGdip(g, L"3", bx, by, badgeSz, badgeSz, fBadge, Gdiplus::Color(255, 255, 255, 255), Gdiplus::StringAlignmentCenter);
-        } else {
-            DrawTextGdip(g, tabLabels[i], tx, tabY, tabW, tabH,
-                         fMed, active ? Gdiplus::Color(255, 15, 23, 42) : Gdiplus::Color(255, 71, 85, 105),
-                         Gdiplus::StringAlignmentCenter);
-        }
+        DrawTextGdip(g, tabLabels[i], tx, tabY, tabW, tabH,
+                     fMed, active ? Gdiplus::Color(255, 15, 23, 42) : Gdiplus::Color(255, 71, 85, 105),
+                     Gdiplus::StringAlignmentCenter);
     }
+    g_AiTabRects[2] = {0,0,0,0};
 
     // ── Dropdown Selector Row (openai | gpt-4o | Microphone) ────────────────
     y = m.ddY;
@@ -2850,10 +2859,10 @@ static void DrawAiAssistantFallbackUI(HDC hdc, int px, int py, int pw, int ph,
                                   Gdiplus::Color(255, 79, 70, 229), 1.3f * s);
 
             const wchar_t* heroTitle = (g_AiFallbackTab == 0) ? L"Live Transcript"
-                                     : (g_AiFallbackTab == 2) ? L"Session Chat"
+                                     : (g_AiFallbackTab == 2) ? L"Concise Answers"
                                                               : L"How can I help you?";
             const wchar_t* heroSub   = (g_AiFallbackTab == 0) ? L"Click Mic below to record audio and transcribe speech into this panel."
-                                     : (g_AiFallbackTab == 2) ? L"Peer-to-peer participant chat is not wired yet. Use AI Agent for questions."
+                                     : (g_AiFallbackTab == 2) ? L"Shows clean AI answer cards without prompt clutter. Ask a question in AI Agent or below."
                                                               : L"Click API Keys to add your OpenAI/Gemini key, type below or attach Screenshot, and press Send.";
             DrawTextGdip(g, heroTitle, x0 + pad + 16.0f * s, cy + 10.0f * s, innerW - 32.0f * s, 28.0f * s,
                          fHero, Gdiplus::Color(255, 15, 23, 42), Gdiplus::StringAlignmentCenter);
@@ -2900,6 +2909,7 @@ static void DrawAiAssistantFallbackUI(HDC hdc, int px, int py, int pw, int ph,
             } else {
                 for (size_t i = 0; i < g_AiMessages.size(); ++i) {
                     const auto& t = g_AiMessages[i];
+                    if (g_AiFallbackTab == 2 && t.role == "user") continue;
                     BubbleLayout bl{};
                     bl.isUser = (t.role == "user");
                     bl.hasShot = t.hasScreenshot;
@@ -3065,14 +3075,19 @@ static void DrawAiAssistantFallbackUI(HDC hdc, int px, int py, int pw, int ph,
     DrawSidebarVectorIcon(g, 5, micX + micSz * 0.5f, micY + micSz * 0.5f,
                           micOn ? Gdiplus::Color(255, 220, 38, 38) : Gdiplus::Color(255, 51, 65, 85), 0.92f * s);
 
-    // ── Bottom Action Bar (Screenshot | Send) ───────────────────────────────
-    float shotW = 124.0f * s, sendW = 92.0f * s;
-    float shotX = x0 + pad;
-    g_AiShotBtnRect = ToRect(shotX, footY, shotW, footH);
-    FillRoundRectGdip(g, shotX, footY, shotW, footH, 9.0f * s,
-                      Gdiplus::Color(255, 248, 250, 252), Gdiplus::Color(255, 226, 232, 240), 1.0f);
-    DrawSidebarVectorIcon(g, 4, shotX + 20.0f * s, footY + footH * 0.5f, Gdiplus::Color(255, 51, 65, 85), 0.92f * s);
-    DrawTextGdip(g, L"Screenshot", shotX + 34.0f * s, footY, shotW - 40.0f * s, footH, fMed, Gdiplus::Color(255, 30, 41, 59), Gdiplus::StringAlignmentNear);
+    // ── Bottom Action Bar (Screenshot on AI Agent / Chat | Send) ────────────
+    float sendW = 92.0f * s;
+    if (g_AiFallbackTab != 0) {
+        float shotW = 124.0f * s;
+        float shotX = x0 + pad;
+        g_AiShotBtnRect = ToRect(shotX, footY, shotW, footH);
+        FillRoundRectGdip(g, shotX, footY, shotW, footH, 9.0f * s,
+                          Gdiplus::Color(255, 248, 250, 252), Gdiplus::Color(255, 226, 232, 240), 1.0f);
+        DrawSidebarVectorIcon(g, 4, shotX + 20.0f * s, footY + footH * 0.5f, Gdiplus::Color(255, 51, 65, 85), 0.92f * s);
+        DrawTextGdip(g, L"Screenshot", shotX + 34.0f * s, footY, shotW - 40.0f * s, footH, fMed, Gdiplus::Color(255, 30, 41, 59), Gdiplus::StringAlignmentNear);
+    } else {
+        g_AiShotBtnRect = {0,0,0,0};
+    }
 
     float sendX = x0 + w - pad - sendW;
     g_AiSendBtnRect = ToRect(sendX, footY, sendW, footH);
@@ -3277,7 +3292,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (PtInRect(&crc, pt)) { copyHover = true; break; }
                 }
                 if (copyHover || PtInRect(&g_AiCollapseBtnRect, pt) || PtInRect(&g_AiNewBtnRect, pt) || PtInRect(&g_AiApiKeyBtnRect, pt) ||
-                    PtInRect(&g_AiTabRects[0], pt) || PtInRect(&g_AiTabRects[1], pt) || PtInRect(&g_AiTabRects[2], pt) ||
+                    PtInRect(&g_AiTabRects[0], pt) || PtInRect(&g_AiTabRects[1], pt) ||
                     PtInRect(&g_AiDropRects[0], pt) || PtInRect(&g_AiDropRects[1], pt) || PtInRect(&g_AiDropRects[2], pt) ||
                     PtInRect(&g_AiMicBtnRect, pt) || PtInRect(&g_AiShotBtnRect, pt) || PtInRect(&g_AiSendBtnRect, pt) ||
                     PtInRect(&g_AiShotChipClearRect, pt) || PtInRect(&g_AiThumbRect, pt)) {
@@ -3537,7 +3552,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;
                     }
                 }
-                for (int ti = 0; ti < 3; ++ti) {
+                for (int ti = 0; ti < 2; ++ti) {
                     if (PtInRect(&g_AiTabRects[ti], pt)) {
                         ClearViewerFocus(hWnd);
                         g_AiFallbackTab = ti;
@@ -3577,7 +3592,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     return 0;
                 }
-                if (g_AiFallbackTab == 1) {
+                if (g_AiFallbackTab == 1 || g_AiFallbackTab == 2) {
                     for (size_t ci = 0; ci < g_AiCopyBtnRects.size() && ci < g_AiMessages.size(); ++ci) {
                         if (PtInRect(&g_AiCopyBtnRects[ci], pt)) {
                             ClearViewerFocus(hWnd);
