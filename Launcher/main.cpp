@@ -3633,11 +3633,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_SidebarOpen && pt.x >= g_SidebarX && pt.x < vw) {
             ClearViewerFocus(hWnd);
             if (msg == WM_LBUTTONDOWN) {
-                if (PtInRect(&g_ShotToastViewRect, pt)) {
-                SetCursor(LoadCursor(NULL, IDC_HAND));
-                return TRUE;
-            }
-            int hit = HitTestSidebar(pt);
+                int hit = HitTestSidebar(pt);
                 switch (hit) {
                 case SB_HOVER_PIN:         g_SbPinned = !g_SbPinned; InvalidateRect(hWnd, 0, FALSE); break;
                 case SB_HOVER_CLOSE:       g_SidebarOpen = false; SetTimer(hWnd, 1, 10, 0); break;
@@ -3674,8 +3670,6 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case SB_HOVER_CLIPBOARD:   g_ClipboardSyncEnabled = !g_ClipboardSyncEnabled; InvalidateRect(hWnd, 0, FALSE); break;
                 default: break;
                 }
-                HandleRecordingClick(hWnd, pt);
-                InvalidateRect(hWnd, 0, FALSE);
             }
             return 0;
         }

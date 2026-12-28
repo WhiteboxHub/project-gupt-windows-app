@@ -278,9 +278,10 @@ The unified launcher is a composition root rather than the owner of every platfo
 
 The frame decoder has a dedicated CTest target for short, oversized and malformed frame packets. Windows CI builds and runs this target alongside the existing IPC and relay suites.
 
+
 ## Session recording (client)
 
-Open the sidebar and click **Record** inside **Capture & Assistant**. While connected and the remote screen is live, the client records it automatically (H.264 MP4, 15 fps) and stops on disconnect, clicking **Stop**, or closing the app.
+Open the sidebar and switch **Recording** ON. While connected and the remote screen is live, the client records it automatically (H.264 MP4, 15 fps) and stops on disconnect, switching OFF, or closing the app.
 
 Files are saved to `Downloads/Gupt/YYYY-MM-DD HH-MM-SS.mp4` (with a Videos or temporary-folder fallback).
 
