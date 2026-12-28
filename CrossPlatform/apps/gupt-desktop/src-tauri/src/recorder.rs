@@ -205,6 +205,7 @@ pub struct SessionRecorder {
     active: Arc<AtomicBool>,
     status: Arc<Mutex<RecordingStatus>>,
     worker: Option<JoinHandle<()>>,
+    audio_worker: Option<JoinHandle<()>>,
 }
 
 impl Default for SessionRecorder {
@@ -219,6 +220,7 @@ impl SessionRecorder {
             active: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(RecordingStatus::default())),
             worker: None,
+            audio_worker: None,
         }
     }
 
@@ -276,32 +278,55 @@ impl SessionRecorder {
         }
 
         self.active.store(true, Ordering::SeqCst);
+        let rec_start = Instant::now();
+
+        // Dedicated real-time audio pump thread (decoupled from 1920x1200 JPEG decode / video writes)
+        // so audio NEVER falls behind or truncates even when video drops below 10 FPS.
+        if has_audio {
+            let active_audio = Arc::clone(&self.active);
+            self.audio_worker = Some(thread::spawn(move || {
+                let mut audio_pushed: u64 = 0;
+                while active_audio.load(Ordering::SeqCst) {
+                    let target_samples = (rec_start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as u64;
+                    let mut attempts = 0;
+                    while active_audio.load(Ordering::SeqCst) && target_samples.saturating_sub(audio_pushed) >= 480 && attempts < 10 {
+                        let chunk = target_samples.saturating_sub(audio_pushed).min(4800) as u32;
+                        let before = unsafe { gupt_rec_audio_frames() };
+                        if !unsafe { gupt_rec_write_audio_pump(chunk) } {
+                            break;
+                        }
+                        let after = unsafe { gupt_rec_audio_frames() };
+                        if after > before {
+                            audio_pushed += after - before;
+                        } else {
+                            // AVAssetWriter input temporarily backpressured; retry next tick
+                            break;
+                        }
+                        attempts += 1;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }));
+        }
+
         let active_flag = Arc::clone(&self.active);
         let status_arc = Arc::clone(&self.status);
 
         self.worker = Some(thread::spawn(move || {
-            let start = Instant::now();
             let frame_interval = Duration::from_millis(1000 / DEFAULT_REC_FPS as u64);
-            let mut next_tick = start;
-            let mut audio_pushed: u64 = 0;
+            let mut next_tick = rec_start;
+            let mut last_seq: u64 = 0;
+            let mut cached_bgra: Option<(u32, u32, Vec<u8>)> = None;
 
             while active_flag.load(Ordering::SeqCst) {
-                let now = Instant::now();
-                let elapsed = now.duration_since(start);
+                let elapsed = rec_start.elapsed();
 
-                // Drive AAC audio track steadily from wall clock so A/V stays synchronized
-                if has_audio {
-                    let target_samples = ((elapsed.as_secs_f64()) * SAMPLE_RATE as f64) as u64;
-                    let delta = target_samples.saturating_sub(audio_pushed).min(4800);
-                    if delta >= 480 {
-                        if unsafe { gupt_rec_write_audio_pump(delta as u32) } {
-                            audio_pushed += delta;
-                        }
-                    }
+                // Only decode JPEG when a new frame has arrived; reuse BGRA buffer on static frames
+                if let Some((seq, fw, fh, bgra)) = screenshot_svc.latest_frame_bgra_if_newer(width, height, last_seq) {
+                    last_seq = seq;
+                    cached_bgra = Some((fw, fh, bgra));
                 }
-
-                // Decode latest cached remote frame and write BGRA to AVAssetWriter
-                if let Some((fw, fh, bgra)) = screenshot_svc.latest_frame_bgra(width, height) {
+                if let Some((fw, fh, ref bgra)) = cached_bgra {
                     let _ = unsafe { gupt_rec_write_bgra(bgra.as_ptr(), fw, fh) };
                 }
 
@@ -335,6 +360,9 @@ impl SessionRecorder {
 
     pub fn stop(&mut self) -> RecordingStatus {
         self.active.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.audio_worker.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }

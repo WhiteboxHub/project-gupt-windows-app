@@ -133,6 +133,7 @@ struct CachedRemoteFrame {
     transport: String,
     width: u32,
     height: u32,
+    frame_seq: u64,
     jpeg_bytes: Vec<u8>,
 }
 
@@ -177,6 +178,7 @@ impl ScreenshotService {
             state.session_connected = true;
             state.width = width;
             state.height = height;
+            state.frame_seq = state.frame_seq.wrapping_add(1);
             state.jpeg_bytes = jpeg_bytes;
             if !transport.is_empty() {
                 state.transport = transport.to_string();
@@ -207,15 +209,21 @@ impl ScreenshotService {
         }
     }
 
-    /// Decodes the latest cached remote JPEG into a top-down 32-bit BGRA buffer for MP4 recording.
-    /// If the decoded frame size differs from target_w x target_h (e.g. ABR shift), resizes cleanly.
-    pub fn latest_frame_bgra(&self, target_w: u32, target_h: u32) -> Option<(u32, u32, Vec<u8>)> {
-        let jpeg_bytes = {
+    /// Decodes the latest cached remote JPEG into a top-down 32-bit BGRA buffer only when
+    /// `frame_seq` has advanced past `last_seq`. If unchanged, returns `None` so callers reuse
+    /// their previous BGRA buffer without wasting CPU re-decoding static frames.
+    pub fn latest_frame_bgra_if_newer(
+        &self,
+        target_w: u32,
+        target_h: u32,
+        last_seq: u64,
+    ) -> Option<(u64, u32, u32, Vec<u8>)> {
+        let (seq, jpeg_bytes) = {
             let state = self.inner.lock().ok()?;
-            if !state.session_connected || state.jpeg_bytes.is_empty() {
+            if !state.session_connected || state.jpeg_bytes.is_empty() || state.frame_seq == last_seq {
                 return None;
             }
-            state.jpeg_bytes.clone()
+            (state.frame_seq, state.jpeg_bytes.clone())
         };
 
         let img = image::load_from_memory_with_format(&jpeg_bytes, image::ImageFormat::Jpeg).ok()?;
@@ -240,7 +248,7 @@ impl ScreenshotService {
             bgra[d + 2] = raw[s];
             bgra[d + 3] = 255;
         }
-        Some((target_w, target_h, bgra))
+        Some((seq, target_w, target_h, bgra))
     }
 
     pub fn capture_remote_frame(&self, request: &BridgeScreenshotRequest) -> BridgeScreenshotResult {

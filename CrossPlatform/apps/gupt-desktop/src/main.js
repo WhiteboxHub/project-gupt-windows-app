@@ -2456,6 +2456,8 @@ const aiMessages = document.getElementById("aiMessages");
 const aiComposerForm = document.getElementById("aiComposerForm");
 const aiPromptInput = document.getElementById("aiPromptInput");
 const aiSendBtn = document.getElementById("aiSendBtn");
+const openAiPanelBtn = document.getElementById("openAiPanelBtn");
+const openAiPanelText = document.getElementById("openAiPanelText");
 
 const AI_MIN_PANEL_WIDTH = 300;
 const AI_MIN_VIEWER_WIDTH = 320;
@@ -2544,6 +2546,12 @@ function maybePushAiFrameSnapshot(jpegBytes, width, height) {
 
 function syncAiPanelLayout() {
   if (!aiSplitter || !aiPanel) return;
+  if (openAiPanelBtn) {
+    openAiPanelBtn.classList.toggle("active", aiPanelEnabled && aiPanelVisible);
+  }
+  if (openAiPanelText) {
+    openAiPanelText.textContent = (aiPanelEnabled && aiPanelVisible) ? "Hide AI Assistant" : "AI Assistant";
+  }
   if (!aiPanelEnabled) {
     aiSplitter.hidden = true;
     aiPanel.hidden = true;
@@ -2626,6 +2634,30 @@ if (aiPanel) {
     }
   });
 }
+
+openAiPanelBtn?.addEventListener("click", async () => {
+  releasePressedRemoteInputs();
+  const nextShow = !(aiPanelEnabled && aiPanelVisible);
+  if (!window.__TAURI__?.core?.invoke) return;
+  try {
+    if (nextShow) {
+      const info = await window.__TAURI__.core.invoke("set_ai_panel_enabled", { enabled: true });
+      aiPanelEnabled = Boolean(info?.enabled);
+      aiPanelVisible = true;
+      renderAiBackendStatus(info?.backend);
+      setAiSessionStatus(isSessionConnected, currentAiTransport());
+      if (aiPanelEnabled && !aiStatusPollTimer) {
+        aiStatusPollTimer = setInterval(pollAiPanelState, 2500);
+      }
+    } else {
+      aiPanelVisible = false;
+      aiPanelFocused = false;
+    }
+    syncAiPanelLayout();
+  } catch (err) {
+    diagLog("WARN", "AI-Panel", `set_ai_panel_enabled failed: ${err?.message || err}`);
+  }
+});
 
 aiPanelToggle?.addEventListener("click", (event) => {
   event.stopPropagation();

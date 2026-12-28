@@ -387,6 +387,29 @@ body {
   color: #fff;
 }
 
+.ai-badge.small {
+  font-size: 10px;
+  padding: 2px 5px;
+}
+
+.ai-open-btn {
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.12);
+  color: #e0e7ff;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.ai-open-btn:hover {
+  background: rgba(99, 102, 241, 0.24);
+  border-color: rgba(129, 140, 248, 0.6);
+}
+
+.ai-open-btn.active {
+  background: rgba(99, 102, 241, 0.32);
+  border-color: rgba(129, 140, 248, 0.8);
+}
+
 .ai-backend-pill {
   display: flex;
   align-items: center;

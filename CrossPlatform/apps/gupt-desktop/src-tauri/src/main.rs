@@ -231,6 +231,18 @@ fn get_ai_panel_state() -> AiPanelStateResponse {
 }
 
 #[tauri::command]
+fn set_ai_panel_enabled(enabled: bool) -> AiPanelStateResponse {
+    let port = configured_ai_backend_port();
+    AI_PANEL_ENABLED.store(enabled, Ordering::SeqCst);
+    if enabled {
+        start_ai_services_if_needed(port);
+    } else {
+        stop_ai_services();
+    }
+    get_ai_panel_state()
+}
+
+#[tauri::command]
 fn start_ai_backend() -> Result<BackendStatusInfo, String> {
     let port = configured_ai_backend_port();
     if let Ok(mut slot) = BACKEND_MGR.lock() {
@@ -978,6 +990,7 @@ fn main() {
             set_keep_awake,
             set_host_background_mode,
             get_ai_panel_state,
+            set_ai_panel_enabled,
             start_ai_backend,
             set_ai_session_status,
             update_remote_frame_snapshot,
