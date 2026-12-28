@@ -51,7 +51,9 @@ bool ScreenRecorder::Start(const std::wstring& path, uint32_t width, uint32_t he
     do {
         hr = MFCreateAttributes(&attrs, 2);
         if (FAILED(hr)) { Fail("MFCreateAttributes failed", hr); break; }
-        attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        // Keep Media Foundation's backpressure enabled. A slow encoder should
+        // throttle only the recording worker rather than build a large queue.
+        attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, FALSE);
         attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
 
         hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, attrs, &writer);
