@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(GuptRemoteDesktop LANGUAGES CXX)
+include(CTest)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +14,7 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Group core dependencies
-set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi comctl32 winhttp)
+set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi comctl32 winhttp ole32)
 
 # Include directories
 set(CORE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
@@ -27,10 +28,16 @@ add_executable(Gupt WIN32
     Shared/Protocol.h
     Core/Capture/ScreenCapturer.h
     Core/Capture/ScreenCapturer.cpp
+    Core/Capture/RemoteFrameDecoder.h
+    Core/Capture/RemoteFrameDecoder.cpp
     Core/Input/InputInjector.h
     Core/Input/InputInjector.cpp
     Core/Network/TcpNetwork.h
     Core/Network/TcpNetwork.cpp
+    Core/Network/WinHttpRelay.h
+    Core/Network/SignalingHttpClient.h
+    Core/Network/SignalingHttpClient.cpp
+    Shared/MessageStream.h
     Core/Recording/ScreenRecorder.h
     Core/Recording/ScreenRecorder.cpp
     Core/Recording/AudioCapture.h
@@ -75,3 +82,10 @@ set_property(TARGET ClientViewer PROPERTY FOLDER "Applications")
 
 # Primary startup project is now the unified launcher
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT Gupt)
+
+if(BUILD_TESTING)
+  add_executable(GuptRecordingProtocolTests Tests/GuptRecordingProtocolTests.cpp)
+  target_include_directories(GuptRecordingProtocolTests PRIVATE ${CORE_INCLUDES})
+  add_dependencies(Gupt GuptRecordingProtocolTests)
+  add_test(NAME gupt_recording_protocol COMMAND GuptRecordingProtocolTests)
+endif()

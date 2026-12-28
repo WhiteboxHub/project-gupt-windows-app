@@ -1,6 +1,6 @@
 # Dynamic Host recording — manual validation
 
-Use identical consent-aware Windows builds on both PCs and the matching Common feature branch. Use a test session and participants who agree to recording. For Host audio, connect with the internet session ID via the authenticated TLS relay, not a plain LAN IP.
+Use identical consent-aware Windows builds on both PCs from this branch (no separate Common checkout needed). Use a test session and participants who agree to recording. For Host audio, connect with the internet session ID via the authenticated TLS relay, not a plain LAN IP. The deployed signaling service must support the relay-v2 authentication contract; confirm that on a test session before runtime validation.
 
 1. Open Host and Client. On the single Host connection dialog select NO (remote access only). Enable Recording on Client; verify denial, no new MP4 and no audio packets. CANCEL rejects connection.
 2. Reconnect and select YES (remote access plus explicitly disclosed session recording). Click Recording ON; automatic audio selection requires no manual mode. Verify no second popup, sidebar remains open, responsive mouse/keyboard and a visible Host red recording dot. Hover the dot to verify the tooltip explains recording and how to stop it. Toggle OFF then ON again in the same session; no second popup should appear. Repeat ON/OFF at least five times; wait for Saving recording to finish each time, verify separate playable MP4s, and verify no extra consent popup.
@@ -18,4 +18,4 @@ cmake -S . -B build-dynamic-recording -G "Visual Studio 18 2026" -A x64
 cmake --build build-dynamic-recording --target Gupt --config Release
 .\build-dynamic-recording\Release\Gupt.exe
 ```
-If cmake is not on PATH, use the Visual Studio bundled cmake executable.
+Run `ctest --test-dir build-dynamic-recording -C Release --output-on-failure` after building. If cmake is not on PATH, use the Visual Studio bundled cmake executable.

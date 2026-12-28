@@ -7,14 +7,28 @@
 #include <vector>
 #include <cstdint>
 #include <cstdio>
-#include <gupt/protocol/ScreenshotBridge.h>
+#include <cctype>
 
 namespace gupt::core::network {
 inline bool IsHex(const std::string& value, size_t n) {
     return value.size() == n && value.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
 inline std::string JsonString(const std::string& json, const char* key) {
-    std::string value; gupt::core::ipc::ExtractJsonString(json, key, value); return value;
+    // The signaling service returns fixed ASCII string fields. Reject escaped or
+    // malformed values; session IDs and host secrets are validated separately.
+    const std::string field = std::string("\"") + key + "\"";
+    size_t i = json.find(field);
+    if (i == std::string::npos) return {};
+    i += field.size();
+    while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i]))) ++i;
+    if (i >= json.size() || json[i++] != ':') return {};
+    while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i]))) ++i;
+    if (i >= json.size() || json[i++] != '"') return {};
+    const size_t end = json.find('"', i);
+    if (end == std::string::npos) return {};
+    std::string value = json.substr(i, end-i);
+    for (unsigned char ch : value) if (ch < 32 || ch > 126 || ch == '\\') return {};
+    return value;
 }
 class WsRelay {
 public:
