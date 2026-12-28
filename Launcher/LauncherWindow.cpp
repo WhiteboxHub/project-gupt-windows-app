@@ -1,13 +1,58 @@
 #include "LauncherWindow.h"
+#include "Core/UI/Win32Drawing.h"
 
+#include <commctrl.h>
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdiplus.lib")
 
-namespace {
+#define CLR_BG       RGB(24, 24, 34)
+#define CLR_HEADER   RGB(110, 80, 240)
+#define CLR_CARD     RGB(34, 34, 50)
+#define CLR_BORDER   RGB(45, 45, 70)
+#define CLR_ACCENT   RGB(120, 100, 255)
+#define CLR_TEXT     RGB(240, 240, 255)
 
+namespace {
+HFONT titleFont = nullptr;
+HFONT bodyFont = nullptr;
+HFONT buttonFont = nullptr;
+HWND hostRadio = nullptr;
+HWND clientRadio = nullptr;
+HWND ipEdit = nullptr;
+LauncherSelection selection;
+
+void CreateLauncherControls(HWND window, HINSTANCE instance) {
+    titleFont = CreateFontA(24, 0, 0, 0, 900, 0, 0, 0, 0, 0, 0, 0, 0, "Segoe UI");
+    bodyFont = CreateFontA(16, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Segoe UI");
+    buttonFont = CreateFontA(18, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Segoe UI");
+
+    hostRadio = CreateWindowExA(0, "BUTTON", "Host (Share Screen)",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 60, 140, 250, 30,
+        window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(101)), instance, nullptr);
+    clientRadio = CreateWindowExA(0, "BUTTON", "Client (View Screen)",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 60, 180, 250, 30,
+        window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(102)), instance, nullptr);
+    SendMessage(hostRadio, BM_SETCHECK, BST_CHECKED, 0);
+
+    ipEdit = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_BORDER,
+        60, 225, 300, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(103)), instance, nullptr);
+    CreateWindowExA(0, "BUTTON", "Launch Gupt", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        60, 290, 140, 42, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(1)), instance, nullptr);
+    CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        220, 290, 140, 42, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(2)), instance, nullptr);
+
+    SendMessage(hostRadio, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont), TRUE);
+    SendMessage(clientRadio, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont), TRUE);
+    SendMessage(ipEdit, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont), TRUE);
+}
+} // namespace
+
+namespace light_ui {
+bool g_EnableLightLauncher = true;
 HFONT g_FontTitle = nullptr;
 HFONT g_FontBody = nullptr;
 HFONT g_FontBtn = nullptr;
@@ -19,7 +64,7 @@ bool g_LauncherEditFocused = false;
 bool g_LauncherNeedIdHint = false;
 int g_LchHover = 0; // 0=none, 1=tabView, 2=tabShare, 3=input, 4=primaryBtn
 RECT g_LchTabViewRect{}, g_LchTabShareRect{}, g_LchInputRect{}, g_LchBtnRect{};
-LauncherSelection g_Selection;
+LauncherSelection g_LightSelection;
 
 RECT ToRect(float x, float y, float w, float h) {
     return RECT{ (LONG)std::lround(x), (LONG)std::lround(y), (LONG)std::lround(x + w), (LONG)std::lround(y + h) };
@@ -87,7 +132,7 @@ void DrawScreenShareIconGdip(Gdiplus::Graphics& g, float cx, float cy, Gdiplus::
     g.DrawLine(&pen, cx + 2.8f * s, cy - 1.0f * s, cx, cy - 3.5f * s);
 }
 
-LRESULT CALLBACK LauncherEditProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT CALLBACK LightLauncherEditProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN) {
         if (wp == VK_RETURN) { PostMessageA(GetParent(hw), WM_COMMAND, 1, 0); return 0; }
         if (wp == VK_ESCAPE) { PostMessageA(GetParent(hw), WM_CLOSE, 0, 0); return 0; }
@@ -109,7 +154,7 @@ LRESULT CALLBACK LauncherEditProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     return res;
 }
 
-void LayoutLauncherEdit(HWND hWnd, int clientW, int clientH) {
+void LayoutLightLauncherEdit(HWND hWnd, int clientW, int clientH) {
     if (!g_hEditIp) return;
     HDC hdc = GetDC(hWnd);
     float s = GetLauncherScale(hdc);
@@ -131,7 +176,7 @@ void LayoutLauncherEdit(HWND hWnd, int clientW, int clientH) {
     ShowWindow(g_hEditIp, g_LauncherShareMode ? SW_HIDE : SW_SHOW);
 }
 
-int HitTestLauncher(POINT pt) {
+int HitTestLightLauncher(POINT pt) {
     if (PtInRect(&g_LchTabViewRect, pt)) return 1;
     if (PtInRect(&g_LchTabShareRect, pt)) return 2;
     if (!g_LauncherShareMode && PtInRect(&g_LchInputRect, pt)) return 3;
@@ -139,9 +184,9 @@ int HitTestLauncher(POINT pt) {
     return 0;
 }
 
-void SubmitLauncher(HWND hWnd) {
-    g_Selection.asHost = g_LauncherShareMode;
-    if (!g_Selection.asHost) {
+void SubmitLightLauncher(HWND hWnd) {
+    g_LightSelection.asHost = g_LauncherShareMode;
+    if (!g_LightSelection.asHost) {
         char buf[128] = {};
         GetWindowTextA(g_hEditIp, buf, sizeof(buf));
         std::string s = buf;
@@ -153,35 +198,18 @@ void SubmitLauncher(HWND hWnd) {
             InvalidateRect(hWnd, NULL, FALSE);
             return;
         }
-        g_Selection.hostIp = s.substr(first, last - first + 1);
+        g_LightSelection.hostIp = s.substr(first, last - first + 1);
     } else {
-        g_Selection.hostIp.clear();
+        g_LightSelection.hostIp.clear();
     }
-    g_Selection.launched = true;
+    g_LightSelection.launched = true;
     DestroyWindow(hWnd);
 }
 
-} // namespace
-
-float GetLauncherScale(HDC hdc) {
-    float dpi = hdc ? ((float)GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f) : 1.0f;
-    if (dpi < 1.0f) dpi = 1.0f;
-    if (dpi > 1.75f) dpi = 1.75f;
-    return dpi;
-}
-
-HWND LauncherIpEditHandle() {
-    return g_hEditIp;
-}
-
-LauncherSelection GetLauncherSelection() {
-    return g_Selection;
-}
-
-LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT CALLBACK LightLauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        g_Selection = {};
+        g_LightSelection = {};
         HDC hdc = GetDC(hWnd);
         float s = GetLauncherScale(hdc);
         if (hdc) ReleaseDC(hWnd, hdc);
@@ -192,9 +220,9 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         HINSTANCE hi = ((LPCREATESTRUCT)lp)->hInstance;
         g_hEditIp = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 100, 24, hWnd, (HMENU)103, hi, NULL);
         SendMessageW(g_hEditIp, WM_SETFONT, (WPARAM)g_FontBody, TRUE);
-        g_OrigEditProc = (WNDPROC)SetWindowLongPtrW(g_hEditIp, GWLP_WNDPROC, (LONG_PTR)LauncherEditProc);
+        g_OrigEditProc = (WNDPROC)SetWindowLongPtrW(g_hEditIp, GWLP_WNDPROC, (LONG_PTR)LightLauncherEditProc);
         RECT cr{}; GetClientRect(hWnd, &cr);
-        LayoutLauncherEdit(hWnd, cr.right, cr.bottom);
+        LayoutLightLauncherEdit(hWnd, cr.right, cr.bottom);
         break;
     }
     case WM_CTLCOLOREDIT: {
@@ -206,7 +234,7 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_SIZE: {
-        LayoutLauncherEdit(hWnd, LOWORD(lp), HIWORD(lp));
+        LayoutLightLauncherEdit(hWnd, LOWORD(lp), HIWORD(lp));
         InvalidateRect(hWnd, NULL, FALSE);
         break;
     }
@@ -345,14 +373,14 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEMOVE: {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
-        int h = HitTestLauncher(pt);
+        int h = HitTestLightLauncher(pt);
         if (h != g_LchHover) { g_LchHover = h; InvalidateRect(hWnd, NULL, FALSE); }
         break;
     }
     case WM_SETCURSOR: {
         if (LOWORD(lp) == HTCLIENT) {
             POINT pt{}; GetCursorPos(&pt); ScreenToClient(hWnd, &pt);
-            int h = HitTestLauncher(pt);
+            int h = HitTestLightLauncher(pt);
             if (h == 1 || h == 2 || h == 4) { SetCursor(LoadCursor(NULL, IDC_HAND)); return TRUE; }
             if (h == 3) { SetCursor(LoadCursor(NULL, IDC_IBEAM)); return TRUE; }
         }
@@ -360,7 +388,7 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONDOWN: {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
-        int h = HitTestLauncher(pt);
+        int h = HitTestLightLauncher(pt);
         if (h == 1 && g_LauncherShareMode) {
             g_LauncherShareMode = false;
             g_LauncherNeedIdHint = false;
@@ -376,12 +404,12 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (h == 3 && !g_LauncherShareMode) {
             SetFocus(g_hEditIp);
         } else if (h == 4) {
-            SubmitLauncher(hWnd);
+            SubmitLightLauncher(hWnd);
         }
         break;
     }
     case WM_KEYDOWN: {
-        if (wp == VK_RETURN) { SubmitLauncher(hWnd); return 0; }
+        if (wp == VK_RETURN) { SubmitLightLauncher(hWnd); return 0; }
         if (wp == VK_ESCAPE) { DestroyWindow(hWnd); return 0; }
         break;
     }
@@ -391,7 +419,7 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (HIWORD(wp) == EN_KILLFOCUS) { g_LauncherEditFocused = false; InvalidateRect(hWnd, NULL, FALSE); }
             else if (HIWORD(wp) == EN_CHANGE && g_LauncherNeedIdHint) { g_LauncherNeedIdHint = false; InvalidateRect(hWnd, NULL, FALSE); }
         }
-        if (LOWORD(wp) == 1) SubmitLauncher(hWnd);
+        if (LOWORD(wp) == 1) SubmitLightLauncher(hWnd);
         if (LOWORD(wp) == 2) DestroyWindow(hWnd);
         break;
     }
@@ -405,4 +433,124 @@ LRESULT CALLBACK LauncherWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     default: return DefWindowProcA(hWnd, msg, wp, lp);
     }
     return 0;
+}
+} // namespace light_ui
+
+float GetLauncherScale(HDC hdc) {
+    float dpi = hdc ? ((float)GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f) : 1.0f;
+    if (dpi < 1.0f) dpi = 1.0f;
+    if (dpi > 1.75f) dpi = 1.75f;
+    return dpi;
+}
+
+HWND LauncherIpEditHandle() {
+    if (light_ui::g_EnableLightLauncher) return light_ui::g_hEditIp;
+    return ipEdit;
+}
+
+LauncherSelection GetLauncherSelection() {
+    if (light_ui::g_EnableLightLauncher) return light_ui::g_LightSelection;
+    return selection;
+}
+
+LRESULT CALLBACK LauncherWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (light_ui::g_EnableLightLauncher) return light_ui::LightLauncherWndProc(window, message, wParam, lParam);
+    switch (message) {
+    case WM_CREATE: {
+        const auto* create = reinterpret_cast<const CREATESTRUCTA*>(lParam);
+        CreateLauncherControls(window, create->hInstance);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        static HBRUSH cardBrush = CreateSolidBrush(CLR_CARD);
+        SetTextColor(reinterpret_cast<HDC>(wParam), CLR_TEXT);
+        SetBkColor(reinterpret_cast<HDC>(wParam), CLR_CARD);
+        return reinterpret_cast<LRESULT>(cardBrush);
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC target = BeginPaint(window, &paint);
+        RECT bounds{};
+        GetClientRect(window, &bounds);
+        HDC back = CreateCompatibleDC(target);
+        HBITMAP bitmap = CreateCompatibleBitmap(target, bounds.right, bounds.bottom);
+        HBITMAP oldBitmap = static_cast<HBITMAP>(SelectObject(back, bitmap));
+
+        RECT header{0, 0, bounds.right, 100};
+        HBRUSH headerBrush = CreateSolidBrush(CLR_HEADER);
+        FillRect(back, &header, headerBrush);
+        DeleteObject(headerBrush);
+        RECT body{0, 100, bounds.right, bounds.bottom};
+        HBRUSH bodyBrush = CreateSolidBrush(CLR_BG);
+        FillRect(back, &body, bodyBrush);
+        DeleteObject(bodyBrush);
+
+        SetBkMode(back, TRANSPARENT);
+        SelectObject(back, titleFont);
+        SetTextColor(back, RGB(255, 255, 255));
+        RECT title{25, 25, bounds.right, 65};
+        DrawTextA(back, "Gupt Remote Desktop", -1, &title, 0);
+        SelectObject(back, bodyFont);
+        SetTextColor(back, RGB(210, 210, 255));
+        RECT subtitle{25, 55, bounds.right, 85};
+        DrawTextA(back, "Secure, lightweight screen sharing", -1, &subtitle, 0);
+        RECT card{30, 120, bounds.right - 30, 240};
+        gupt::core::ui::DrawRoundedRect(back, card, 10, CLR_CARD, CLR_BORDER, 1);
+
+        BitBlt(target, 0, 0, bounds.right, bounds.bottom, back, 0, 0, SRCCOPY);
+        SelectObject(back, oldBitmap);
+        DeleteObject(bitmap);
+        DeleteDC(back);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_COMMAND: {
+        const int command = LOWORD(wParam);
+        if (command == 101) ShowWindow(ipEdit, SW_HIDE);
+        if (command == 102) ShowWindow(ipEdit, SW_SHOW);
+        if (command == 1) {
+            selection.asHost = SendMessage(hostRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (!selection.asHost) {
+                char host[64]{};
+                GetWindowTextA(ipEdit, host, static_cast<int>(sizeof(host)));
+                selection.hostIp = host;
+            }
+            selection.launched = true;
+            DestroyWindow(window);
+        } else if (command == 2) {
+            selection = {};
+            DestroyWindow(window);
+        }
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        const bool launch = item->CtlID == 1;
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        ScreenToClient(window, &cursor);
+        const bool hovered = PtInRect(&item->rcItem, cursor) != FALSE;
+        const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+        const COLORREF background = launch
+            ? (pressed ? RGB(100, 70, 220) : (hovered ? RGB(130, 100, 255) : CLR_ACCENT))
+            : (pressed ? RGB(30, 30, 45) : (hovered ? RGB(45, 45, 65) : CLR_CARD));
+        gupt::core::ui::DrawRoundedRect(item->hDC, item->rcItem, 8, background, CLR_BORDER, 1);
+        SetBkMode(item->hDC, TRANSPARENT);
+        SetTextColor(item->hDC, CLR_TEXT);
+        SelectObject(item->hDC, buttonFont);
+        RECT textRect = item->rcItem;
+        DrawTextA(item->hDC, launch ? "Launch Gupt" : "Cancel", -1,
+                  &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return TRUE;
+    }
+    case WM_DESTROY:
+        if (titleFont) DeleteObject(titleFont);
+        if (bodyFont) DeleteObject(bodyFont);
+        if (buttonFont) DeleteObject(buttonFont);
+        titleFont = bodyFont = buttonFont = nullptr;
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcA(window, message, wParam, lParam);
+    }
 }
