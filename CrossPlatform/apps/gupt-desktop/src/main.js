@@ -45,6 +45,9 @@ const WS_SCHEME = SIGNALING_SCHEME === "http" ? "ws" : "wss";
 const HTTP_BASE = `${SIGNALING_SCHEME}://${SIGNALING_HOST}`;
 const RELAY_BASE_V2 = `${WS_SCHEME}://${SIGNALING_HOST}/relay-v2`;
 const RELAY_BASE_V1 = `${WS_SCHEME}://${SIGNALING_HOST}/relay`;
+const FORCE_LEGACY_MODE = urlParams.get("legacy") === "1";
+const EXPLICIT_RELAY_MODE = urlParams.get("relayMode") || (typeof import.meta !== "undefined" && import.meta.env?.VITE_GUPT_RELAY_MODE) || "";
+const cachedRelayModeByHost = new Map();
 const FRAME_INTERVAL_MS = 25; // ~40 FPS - fluid and responsive
 const JPEG_QUALITY = 0.72; // Crisp text clarity while keeping frames compact
 const MAX_RELAY_BUFFER_BYTES = 128_000; // Drop frames when relay socket buffer exceeds 128KB to guarantee low latency
@@ -70,15 +73,35 @@ let lastFrameReceivedAt = 0;
 
 let lastKnownSessionId = "";
 
+function setTextIfChanged(el, text) {
+  if (!el) return false;
+  const next = String(text ?? "");
+  if (el.textContent === next) return false;
+  el.textContent = next;
+  return true;
+}
+
+function setHiddenIfChanged(el, hidden) {
+  if (!el) return false;
+  const next = !!hidden;
+  if (el.hidden === next) return false;
+  el.hidden = next;
+  return true;
+}
+
 function triggerManualReconnect() {
   const session = activeSessionId || lastKnownSessionId || sessionInput.value.trim();
   if (!session) return;
   console.log("[RECONNECT] User requested stream reconnect for session:", session);
-  if (freezeBanner) freezeBanner.hidden = true;
-  streamStatus.textContent = "Reconnecting stream...";
+  setHiddenIfChanged(freezeBanner, true);
+  setTextIfChanged(streamStatus, "Reconnecting stream...");
   pendingFrames = [];
   if (webrtcPc && webrtcPc.connectionState !== "connected") {
     cleanupWebRtcPeerConnection("manual-reconnect");
+  }
+  if (relay && relay.readyState === WebSocket.CONNECTING && activeSessionId === session) {
+    diagLog("INFO", "Relay-WS", `Skipping duplicate manual reconnect while socket CONNECTING (session=${session})`);
+    return;
   }
   if (isSessionConnected && relayAuthenticated && relay?.readyState === WebSocket.OPEN) {
     sendControlPacket("refresh", encodeMessage(MessageType.RefreshRequest));
@@ -161,13 +184,31 @@ if (fullScreenBtn && exitFullScreenBtn) {
   });
 }
 
-window.addEventListener("resize", () => {
-  if (window.__TAURI__?.core?.invoke) {
-    window.__TAURI__.core.invoke("is_fullscreen").then((fs) => {
-      syncFullscreenButtons(!!fs);
-    }).catch(() => { });
-  }
-});
+let resizeRafPending = false;
+let lastFullscreenCheckAt = 0;
+
+function handleUnifiedResize() {
+  if (resizeRafPending) return;
+  resizeRafPending = true;
+  const run = () => {
+    resizeRafPending = false;
+    resizeCanvas();
+    if (aiPanelEnabled) {
+      syncAiPanelLayout();
+    }
+    const now = performance.now();
+    if (window.__TAURI__?.core?.invoke && now - lastFullscreenCheckAt >= 250) {
+      lastFullscreenCheckAt = now;
+      window.__TAURI__.core.invoke("is_fullscreen").then((fs) => {
+        syncFullscreenButtons(!!fs);
+      }).catch(() => { });
+    }
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  else run();
+}
+
+window.addEventListener("resize", handleUnifiedResize);
 
 const sidebarToggle = document.getElementById("sidebarToggle");
 const sidebar = document.getElementById("sidebar");
@@ -253,6 +294,13 @@ let diagMouseWebRtcSent = 0;
 let diagMouseRelaySent = 0;
 let diagAckWebRtcSent = 0;
 let diagAckRelaySent = 0;
+// Billing & request measurement counters (cumulative totals for window comparisons)
+let diagHttpHealthTotal = 0;
+let diagHttpRegisterTotal = 0;
+let diagWsConnectTotal = 0;
+let diagWsAuthTotal = 0;
+let diagWsClose1008Total = 0;
+let diagReconnectTotal = 0;
 
 const DIAG_MAX_BUFFER = 100;
 let diagLogQueue = [];
@@ -832,10 +880,9 @@ clipboardSyncToggle?.addEventListener("change", () => {
   }
 });
 
-window.addEventListener("resize", resizeCanvas);
 if (window.ResizeObserver) {
   const ro = new ResizeObserver(() => {
-    resizeCanvas();
+    handleUnifiedResize();
   });
   ro.observe(document.documentElement);
 }
@@ -877,14 +924,32 @@ function clearCanvas(message = "") {
 }
 
 async function detectClientRelayMode() {
+  if (FORCE_LEGACY_MODE) {
+    diagLog("INFO", "Relay-WS", "Explicit ?legacy=1 requested -> relayMode=legacy");
+    return "legacy";
+  }
+  if (EXPLICIT_RELAY_MODE === "v2") {
+    return "v2";
+  }
+  // Skip redundant /health billing probes for the known production V2 Cloud Run host
+  if (SIGNALING_HOST === DEFAULT_SIGNALING_HOST && !EXPLICIT_RELAY_MODE) {
+    cachedRelayModeByHost.set(SIGNALING_HOST, "v2");
+    return "v2";
+  }
+  if (cachedRelayModeByHost.has(SIGNALING_HOST)) {
+    return cachedRelayModeByHost.get(SIGNALING_HOST);
+  }
   try {
+    diagHttpHealthTotal += 1;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
     const res = await fetch(`${HTTP_BASE}/health`, controller ? { signal: controller.signal } : undefined);
     if (timer) clearTimeout(timer);
     if (!res.ok) return "v2";
     const data = await res.json();
-    const detected = (data?.relay === "/relay-v2" || isV2ServerVersion(data?.version)) ? "v2" : "legacy";
+    const isExplicitV1 = typeof data?.version === "string" && !isV2ServerVersion(data.version) && data?.relay !== "/relay-v2";
+    const detected = isExplicitV1 ? "legacy" : "v2";
+    cachedRelayModeByHost.set(SIGNALING_HOST, detected);
     diagLog("INFO", "Relay-WS", `Detected signaling server version=${data?.version || "unknown"} -> relayMode=${detected}`);
     return detected;
   } catch (err) {
@@ -892,6 +957,10 @@ async function detectClientRelayMode() {
     return "v2";
   }
 }
+
+let sessionAttemptGen = 0;
+let connectInFlight = false;
+let hostRegisterInFlight = false;
 
 function extractConnectToken(payload) {
   if (!payload || payload.byteLength < 96) return "";
@@ -903,36 +972,57 @@ function extractConnectToken(payload) {
 async function startClient() {
   const session = sessionInput.value.trim();
   if (!session) {
-    statusEl.textContent = "Enter a session ID.";
+    setTextIfChanged(statusEl, "Enter a session ID.");
+    return;
+  }
+  if (connectInFlight && activeSessionId === session) {
+    diagLog("INFO", "Session", `Ignoring duplicate startClient while connect in flight (session=${session})`);
     return;
   }
 
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-    diagLog("INFO", "Relay-WS", "Cleared pending reconnect timer on startClient");
-  }
-  closeRelaySocket("start-client");
-  intentionalDisconnect = false;
-  isSessionConnected = false;
-  setAiSessionStatus(false, "disconnected");
-  relayAuthenticated = false;
-  activeSessionId = session;
-  reconnectAttempts = 0;
-  lastFrameReceivedAt = 0;
-  pendingFrames = [];
+  const attemptGen = ++sessionAttemptGen;
+  connectInFlight = true;
+  try {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      diagLog("INFO", "Relay-WS", "Cleared pending reconnect timer on startClient");
+    }
+    closeRelaySocket("start-client");
+    intentionalDisconnect = false;
+    isSessionConnected = false;
+    setAiSessionStatus(false, "disconnected");
+    relayAuthenticated = false;
+    activeSessionId = session;
+    reconnectAttempts = 0;
+    lastFrameReceivedAt = 0;
+    pendingFrames = [];
 
-  clearCanvas(`Connecting to host (${session})...`);
-  showViewer();
-  setKeepAwake(true);
-  streamStatus.textContent = "Probing relay server...";
-  relayMode = await detectClientRelayMode();
-  streamStatus.textContent = "Connecting to host...";
-  diagLog("INFO", "Session", `Starting client session=${session} relayMode=${relayMode}`, true);
-  connectRelay("client", session);
+    clearCanvas(`Connecting to host (${session})...`);
+    showViewer();
+    setKeepAwake(true);
+    setTextIfChanged(streamStatus, "Connecting to host...");
+    relayMode = await detectClientRelayMode();
+    if (attemptGen !== sessionAttemptGen || intentionalDisconnect || activeSessionId !== session) {
+      diagLog("INFO", "Session", `Aborted superseded startClient attempt (session=${session})`);
+      return;
+    }
+    diagLog("INFO", "Session", `Starting client session=${session} relayMode=${relayMode}`, true);
+    connectRelay("client", session);
+  } finally {
+    if (attemptGen === sessionAttemptGen) {
+      connectInFlight = false;
+    }
+  }
 }
 
 async function startHost() {
+  if (hostRegisterInFlight) {
+    diagLog("INFO", "Session", "Ignoring duplicate startHost while registration in flight");
+    return;
+  }
+  const attemptGen = ++sessionAttemptGen;
+  hostRegisterInFlight = true;
   try {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -940,8 +1030,13 @@ async function startHost() {
       diagLog("INFO", "Relay-WS", "Cleared pending reconnect timer on startHost");
     }
     closeRelaySocket("start-host");
-    statusEl.textContent = "Registering host...";
+    setTextIfChanged(statusEl, "Registering host...");
+    diagHttpRegisterTotal += 1;
     const register = await fetch(`${HTTP_BASE}/register`);
+    if (attemptGen !== sessionAttemptGen) {
+      diagLog("INFO", "Session", "Aborted superseded startHost registration");
+      return;
+    }
     if (!register.ok) {
       throw new Error(`Registration failed (${register.status})`);
     }
@@ -1006,7 +1101,11 @@ async function startHost() {
   } catch (err) {
     console.error("Host Error:", err);
     reportError("host-start", err);
-    statusEl.textContent = `Host Error: ${err.message}`;
+    setTextIfChanged(statusEl, `Host Error: ${err.message}`);
+  } finally {
+    if (attemptGen === sessionAttemptGen) {
+      hostRegisterInFlight = false;
+    }
   }
 }
 
@@ -1032,6 +1131,7 @@ function closeRelaySocket(reason = "replaced", deferCloseMs = 0) {
 
 function openRelay(role, session) {
   const base = relayMode === "v2" ? RELAY_BASE_V2 : RELAY_BASE_V1;
+  diagWsConnectTotal += 1;
   const ws = new WebSocket(`${base}?role=${encodeURIComponent(role)}&session=${encodeURIComponent(session)}`);
   ws.binaryType = "arraybuffer";
   return ws;
@@ -1068,12 +1168,14 @@ function connectRelay(role, session) {
     if (relayMode === "v2") {
       if (role === "host") {
         if (activeHostSecret) {
+          diagWsAuthTotal += 1;
           ws.send(JSON.stringify({ type: "relay_auth", role: "host", sessionId: session, hostSecret: activeHostSecret }));
         }
-        statusEl.textContent = `Hosting. Session ID: ${session} (Authenticating...)`;
+        setTextIfChanged(statusEl, `Hosting. Session ID: ${session} (Authenticating...)`);
       } else {
+        diagWsAuthTotal += 1;
         ws.send(JSON.stringify({ type: "relay_auth", role: "client", sessionId: session }));
-        streamStatus.textContent = "Authenticating with relay...";
+        setTextIfChanged(streamStatus, "Authenticating with relay...");
       }
     } else {
       reconnectAttempts = 0;
@@ -1107,6 +1209,16 @@ function computeReconnectDelayMs(attempt) {
   const base = Math.min(1000 * Math.pow(2, Math.max(0, attempt - 1)), 30000);
   const jitter = Math.round(base * (Math.random() * 0.25));
   return base + jitter;
+}
+
+function isPermanentRelayClose(role, closeCode, closeReason) {
+  if (closeCode !== 1008) return false;
+  // On V2 Cloud Run, a peer disconnect can close the Host socket with 1008 "Peer disconnected".
+  // Keep the Host session alive so the client can reconnect without burning a new /register call.
+  if (role === "host" && /peer disconnected/i.test(closeReason || "")) {
+    return false;
+  }
+  return true;
 }
 
 function handleRelayClose(role, session, closedWs = null, closedGen = null, closeCode = 0, closeReason = "") {
@@ -1153,25 +1265,37 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null, clos
     return;
   }
 
-  // Permanent server rejection (1008 = invalid/expired session, auth failure, disabled route): do NOT retry
+  // Handle permanent 1008 rejections without retrying; allow Host recovery on "Peer disconnected"
   if (closeCode === 1008) {
-    diagLog("WARN", "Relay-WS", `Permanent relay close (${closeCode}: ${closeReason || "invalid/expired session"}); stopping reconnect retries`, true);
-    if (webrtcPc) {
-      cleanupWebRtcPeerConnection("relay-permanent-close");
-    }
-    if (role === "host") {
+    diagWsClose1008Total += 1;
+    if (!isPermanentRelayClose(role, closeCode, closeReason)) {
+      diagLog("INFO", "Relay-WS", `Transient host close (${closeCode}: ${closeReason}); keeping Host session=${session} alive for reconnect`, true);
       hostApproved = false;
       hostApprovalPending = false;
       approvedClientToken = "";
       pendingClientToken = "";
-      if (hostApprovalModal) hostApprovalModal.hidden = true;
+      if (hostApprovalModal) setHiddenIfChanged(hostApprovalModal, true);
       stopHostStreaming();
-      statusEl.textContent = `Session expired or rejected (${closeReason || "1008"}). Start Host again for a new session.`;
+      setTextIfChanged(statusEl, `Controller disconnected. Waiting to reconnect (${session})...`);
     } else {
-      streamStatus.textContent = `Session expired or rejected (${closeReason || "1008"}).`;
-      statusEl.textContent = "Session expired or invalid. Enter a new Session ID.";
+      diagLog("WARN", "Relay-WS", `Permanent relay close (${closeCode}: ${closeReason || "invalid/expired session"}); stopping reconnect retries`, true);
+      if (webrtcPc) {
+        cleanupWebRtcPeerConnection("relay-permanent-close");
+      }
+      if (role === "host") {
+        hostApproved = false;
+        hostApprovalPending = false;
+        approvedClientToken = "";
+        pendingClientToken = "";
+        if (hostApprovalModal) setHiddenIfChanged(hostApprovalModal, true);
+        stopHostStreaming();
+        setTextIfChanged(statusEl, `Session expired or rejected (${closeReason || "1008"}). Start Host again for a new session.`);
+      } else {
+        setTextIfChanged(streamStatus, `Session expired or rejected (${closeReason || "1008"}).`);
+        setTextIfChanged(statusEl, "Session expired or invalid. Enter a new Session ID.");
+      }
+      return;
     }
-    return;
   }
 
   if (reconnectTimer) {
@@ -1179,12 +1303,13 @@ function handleRelayClose(role, session, closedWs = null, closedGen = null, clos
     reconnectTimer = null;
   }
   reconnectAttempts += 1;
+  diagReconnectTotal += 1;
   // Session persistence: exponential backoff with jitter (1s -> 30s cap + 0-25% jitter)
   const delay = computeReconnectDelayMs(reconnectAttempts);
   if (role === "host") {
-    statusEl.textContent = `Relay connection lost. Reconnecting in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})...`;
+    setTextIfChanged(statusEl, `Relay connection lost. Reconnecting in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})...`);
   } else {
-    streamStatus.textContent = `Connection lost. Reconnecting (attempt ${reconnectAttempts})...`;
+    setTextIfChanged(streamStatus, `Connection lost. Reconnecting (attempt ${reconnectAttempts})...`);
   }
   diagLog("INFO", "Relay-WS", `Scheduling reconnect timer (role=${role}, session=${session}, attempt=${reconnectAttempts}, delayMs=${delay})`);
   reconnectTimer = setTimeout(() => {
@@ -1537,16 +1662,13 @@ let metricsBitrate = "0.0";
 function updateMetricsDisplay() {
   if (viewer.hidden || !streamStatus || !isSessionConnected) return;
   const latencyStr = metricsLatency > 0 && metricsLatency < 5000 ? `${metricsLatency}ms` : "<35ms";
-  streamStatus.textContent = `Connected (${metricsFps} FPS • ${latencyStr} • ${metricsBitrate} Mbps)`;
+  setTextIfChanged(streamStatus, `Connected (${metricsFps} FPS • ${latencyStr} • ${metricsBitrate} Mbps)`);
 }
 
 function resizeCanvas() {
-  if (viewMode === "stretch") {
-    canvas.style.objectFit = "fill";
-  } else if (viewMode === "cover") {
-    canvas.style.objectFit = "cover";
-  } else {
-    canvas.style.objectFit = "contain";
+  const fit = viewMode === "stretch" ? "fill" : (viewMode === "cover" ? "cover" : "contain");
+  if (canvas.style.objectFit !== fit) {
+    canvas.style.objectFit = fit;
   }
 }
 
@@ -1662,13 +1784,6 @@ canvas.addEventListener("mousemove", (event) => {
 });
 
 window.addEventListener("contextmenu", (event) => {
-  if (!viewer.hidden && !isTargetInsideAiPanel(event.target)) {
-    event.preventDefault();
-    event.stopPropagation();
-  }
-}, { capture: true });
-
-document.addEventListener("contextmenu", (event) => {
   if (!viewer.hidden && !isTargetInsideAiPanel(event.target)) {
     event.preventDefault();
     event.stopPropagation();
@@ -2403,9 +2518,9 @@ setInterval(() => {
     return;
   }
   if (!hasTransport) {
-    if (freezeBanner) freezeBanner.hidden = true;
+    setHiddenIfChanged(freezeBanner, true);
     if (streamStatus && !streamStatus.textContent.startsWith("Reconnecting")) {
-      streamStatus.textContent = "Network disconnected — reconnecting automatically...";
+      setTextIfChanged(streamStatus, "Network disconnected — reconnecting automatically...");
     }
     return;
   }
@@ -2413,13 +2528,11 @@ setInterval(() => {
   if (lastFrameReceivedAt > 0 && now - lastFrameReceivedAt > 6500) {
     const elapsedSec = Math.round((now - lastFrameReceivedAt) / 1000);
     if (freezeBanner) {
-      if (freezeBannerText) {
-        freezeBannerText.textContent = `Stream paused — no video updates for ${elapsedSec}s`;
-      }
-      freezeBanner.hidden = false;
+      setTextIfChanged(freezeBannerText, `Stream paused — no video updates for ${elapsedSec}s`);
+      setHiddenIfChanged(freezeBanner, false);
     }
   } else {
-    if (freezeBanner) freezeBanner.hidden = true;
+    setHiddenIfChanged(freezeBanner, true);
   }
 }, 1000);
 
@@ -2475,7 +2588,8 @@ setInterval(() => {
     `avgDecMs=${rend ? (decMs / rend).toFixed(1) : "0.0"} avgRendMs=${rend ? (rendMs / rend).toFixed(1) : "0.0"} ` +
     `pendQ=${pendingFrames.length} ws=${relay ? relay.readyState : -1} wsBuf=${relay ? relay.bufferedAmount : 0} ` +
     `pc=${webrtcPc?.connectionState || "none"} ice=${webrtcPc?.iceConnectionState || "none"} gather=${webrtcPc?.iceGatheringState || "none"} dc=${webrtcDc?.readyState || "none"} ` +
-    `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail}`
+    `ctrlW=${cWSent}/${cWRecv} ctrlR=${cRSent}/${cRRecv} kbd=${kbdW}/${kbdR} mouse=${mW}/${mR} ack=${ackW}/${ackR} ctrlFail=${cFail} ` +
+    `httpH=${diagHttpHealthTotal} httpR=${diagHttpRegisterTotal} wsC=${diagWsConnectTotal} wsA=${diagWsAuthTotal} ws1008=${diagWsClose1008Total} reconn=${diagReconnectTotal}`
   );
 }, 5000);
 
@@ -2624,23 +2738,30 @@ function appendAiMessage(role, text) {
   aiMessages.scrollTop = aiMessages.scrollHeight;
 }
 
+let lastAiStateSig = "";
+
 function renderAiBackendStatus(backend) {
   if (!aiStatusDot || !aiStatusText || !backend) return;
   const state = backend.state || "stopped";
-  aiStatusDot.className = "ai-status-dot";
-  if (state === "ready_managed" || state === "ready_external") {
-    aiStatusDot.classList.add("ready");
-    aiStatusText.textContent = state === "ready_external" ? `Ready (Ext :${backend.port})` : `Ready (:${backend.port})`;
-  } else if (state === "starting" || state === "restarting") {
-    aiStatusDot.classList.add("starting");
-    aiStatusText.textContent = state === "restarting" ? "Restarting..." : "Starting...";
-  } else if (state === "failed") {
-    aiStatusDot.classList.add("failed");
-    aiStatusText.textContent = "Offline";
-  } else {
-    aiStatusText.textContent = "Stopped";
-  }
-  if (aiStatusText.parentElement && backend.message) {
+  const nextLabel =
+    (state === "ready_managed" || state === "ready_external")
+      ? (state === "ready_external" ? `Ready (Ext :${backend.port})` : `Ready (:${backend.port})`)
+      : (state === "starting" || state === "restarting")
+        ? (state === "restarting" ? "Restarting..." : "Starting...")
+        : state === "failed"
+          ? "Offline"
+          : "Stopped";
+  const nextClass =
+    (state === "ready_managed" || state === "ready_external")
+      ? "ai-status-dot ready"
+      : (state === "starting" || state === "restarting")
+        ? "ai-status-dot starting"
+        : state === "failed"
+          ? "ai-status-dot failed"
+          : "ai-status-dot";
+  if (aiStatusDot.className !== nextClass) aiStatusDot.className = nextClass;
+  setTextIfChanged(aiStatusText, nextLabel);
+  if (aiStatusText.parentElement && backend.message && aiStatusText.parentElement.title !== backend.message) {
     aiStatusText.parentElement.title = backend.message;
   }
 }
@@ -2649,9 +2770,15 @@ async function pollAiPanelState() {
   if (!window.__TAURI__?.core?.invoke) return;
   try {
     const info = await window.__TAURI__.core.invoke("get_ai_panel_state");
-    aiPanelEnabled = Boolean(info?.enabled);
-    syncAiPanelLayout();
-    renderAiBackendStatus(info?.backend);
+    const nextEnabled = Boolean(info?.enabled);
+    const sig = `${nextEnabled}|${info?.backend?.state || ""}|${info?.backend?.message || ""}|${info?.backend?.port || ""}`;
+    if (sig !== lastAiStateSig) {
+      const enabledChanged = nextEnabled !== aiPanelEnabled;
+      lastAiStateSig = sig;
+      aiPanelEnabled = nextEnabled;
+      if (enabledChanged) syncAiPanelLayout();
+      renderAiBackendStatus(info?.backend);
+    }
     if (aiPanelEnabled && !aiStatusPollTimer) {
       aiStatusPollTimer = setInterval(pollAiPanelState, 2500);
     } else if (!aiPanelEnabled && aiStatusPollTimer) {
@@ -2839,10 +2966,6 @@ aiComposerForm?.addEventListener("submit", async (event) => {
   } finally {
     if (aiSendBtn) aiSendBtn.disabled = false;
   }
-});
-
-window.addEventListener("resize", () => {
-  if (aiPanelEnabled) syncAiPanelLayout();
 });
 
 pollAiPanelState();
