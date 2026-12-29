@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <vector>
 #include <string>
+#include <cstring>
+#include <utility>
 
 namespace gupt {
 namespace shared {
@@ -16,7 +18,9 @@ enum class MessageType : uint8_t {
     Disconnect = 7,
     ClipboardText = 8,  // UTF-8 clipboard text sync
     ClipboardImage = 9, // Binary clipboard Image (BMP/DIB) sync
-    RecordingState = 10 // Client -> Host: the client is (not) recording the session
+    RecordingState = 10, // Legacy notice only; retained for wire compatibility
+    RecordingRequest = 11, // Client requests or renews screen recording, or stops it
+    RecordingPermission = 12 // Host replies with permission for the request ID
 };
 
 #pragma pack(push, 1) // Ensure no padding for raw struct serialization
@@ -67,6 +71,10 @@ struct KeyboardEvent {
 struct RecordingNotice {
     bool recording;
 };
+
+struct RecordingRequest { uint32_t id; uint8_t active; };
+struct RecordingPermission { uint32_t id; uint8_t allowed; };
+static_assert(sizeof(RecordingRequest)==5 && sizeof(RecordingPermission)==5, "Recording packets must remain packed");
 
 #pragma pack(pop)
 
