@@ -19,15 +19,24 @@ class WsRelay {
 public:
     HINTERNET hSession=NULL, hConnect=NULL, hRequest=NULL, hWS=NULL;
     std::atomic<bool> connected{false};
+    std::atomic<DWORD> lastHttpStatus{0};
+    std::atomic<USHORT> lastCloseCode{0};
+    std::atomic<bool> permanentFailure{false};
     std::mutex mtx;
     bool Open(const std::string& host, int port, const std::string& role,
               const std::string& session, const std::string& secret, bool secure) {
         Close();
+        lastHttpStatus.store(0);
+        lastCloseCode.store(0);
+        permanentFailure.store(false);
         if (!IsHex(session, 8) || (role != "host" && role != "client") ||
             (role == "host" && !IsHex(secret, 64)) ||
-            (!secure && host != "127.0.0.1" && host != "localhost")) return false;
+            (!secure && host != "127.0.0.1" && host != "localhost")) {
+            permanentFailure.store(true);
+            return false;
+        }
         std::string path = "/relay-v2?role=" + role + "&session=" + session;
-        hSession = WinHttpOpen(L"Gupt/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        hSession = WinHttpOpen(L"Gupt/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if(!hSession) return false;
         WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 15000);
         std::wstring wHost(host.begin(), host.end());
@@ -39,6 +48,18 @@ public:
         if(!hRequest) { Close(); return false; }
         WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
         if (WinHttpSendRequest(hRequest, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(hRequest, NULL)) {
+            DWORD httpStatus = 0;
+            DWORD statusSize = sizeof(httpStatus);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &httpStatus, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+                lastHttpStatus.store(httpStatus);
+                if (httpStatus == 400 || httpStatus == 401 || httpStatus == 403 ||
+                    httpStatus == 404 || httpStatus == 410 || httpStatus == 429) {
+                    permanentFailure.store(true);
+                    Close();
+                    return false;
+                }
+            }
             hWS = WinHttpWebSocketCompleteUpgrade(hRequest, NULL);
             WinHttpCloseHandle(hRequest); hRequest = NULL;
             if(hWS) {
@@ -105,7 +126,17 @@ private:
         WINHTTP_WEB_SOCKET_BUFFER_TYPE type; DWORD read = 0;
         do {
             DWORD r = WinHttpWebSocketReceive(ws, frag.data(), static_cast<DWORD>(frag.size()), &read, &type);
-            if (r != ERROR_SUCCESS || type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+            if (r != ERROR_SUCCESS) {
+                connected.store(false); return {};
+            }
+            if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                USHORT closeCode = 0;
+                char reasonBuf[128] = {};
+                DWORD reasonLen = 0;
+                if (WinHttpWebSocketQueryCloseStatus(ws, &closeCode, reasonBuf, sizeof(reasonBuf), &reasonLen) == ERROR_SUCCESS) {
+                    lastCloseCode.store(closeCode);
+                    if (closeCode == 1008) permanentFailure.store(true);
+                }
                 connected.store(false); return {};
             }
             isText = type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE ||
