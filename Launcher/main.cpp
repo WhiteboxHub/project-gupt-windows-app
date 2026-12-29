@@ -6,6 +6,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
+#include <wincrypt.h>
 #include <commctrl.h>
 #include <string>
 #include <mutex>
@@ -47,7 +49,7 @@
 using namespace gupt;
 
 // ── Global State & Configurations ───────────────────────────────────────────
-static std::string g_SignalingHost = "gupt-signal-server-560359652969.us-central1.run.app";
+static std::string g_SignalingHost = "gupt-signal-server-v2-560359652969.us-central1.run.app";
 static int g_SignalingPort = 443;
 static std::string g_CurrentSessionId = "";
 static std::string g_HostIp = "";
@@ -199,6 +201,8 @@ static const UINT WM_APP_SET_TITLE = WM_APP + 104;
 static const UINT WM_APP_AI_FOCUSED = WM_APP + 105;
 static const UINT WM_APP_AI_RESPONSE = WM_APP + 106;
 static const UINT WM_APP_AI_TRANSCRIPT = WM_APP + 107;
+static const UINT WM_APP_AI_SESSION_READY = WM_APP + 108;
+static const UINT WM_APP_AI_PROVIDER_READY = WM_APP + 109;
 static const UINT WM_APP_CHILD_BACKEND_RECONNECTED = WM_APP + 102; // Sent to g_AiChildHwnd
 static const UINT WM_APP_CHILD_CLEAR_FOCUS = WM_APP + 103;         // Sent to g_AiChildHwnd
 static const int kSplitterWidth = 12;
@@ -254,8 +258,16 @@ struct AiChatTurn {
 };
 
 struct AiAsyncResult {
+    bool hasTranscript = false;
+    std::string transcript;
     bool ok = false;
     std::string text;
+    std::string error;
+};
+
+struct AiSessionResult {
+    bool ok = false;
+    std::string sessionId;
     std::string error;
 };
 
@@ -263,6 +275,10 @@ static int g_AiProviderIdx = 0;      // 0 = openai, 1 = gemini
 static int g_AiModelIdx = 0;         // index into active provider model list
 static int g_AiAudioSourceIdx = 0;   // 0 = Microphone, 1 = System Audio, 2 = Mic + System
 static std::string g_AiOpenAiKey;
+static std::string g_AiServiceToken;
+static std::string g_AiSessionId;
+static std::atomic<bool> g_AiSessionReady{false};
+static std::atomic<bool> g_AiProviderReady{false};
 static std::string g_AiGeminiKey;
 static std::vector<AiChatTurn> g_AiMessages;
 static std::string g_AiTranscriptText;
@@ -381,48 +397,119 @@ static std::wstring GetAiKeysFilePath() {
     return dir + L"\\ai_keys.ini";
 }
 
+static bool SaveAiApiKeys();
+
 static void LoadAiApiKeys() {
-    std::wstring path = GetAiKeysFilePath();
-    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf != INVALID_HANDLE_VALUE) {
-        DWORD sz = GetFileSize(hf, NULL);
-        if (sz > 0 && sz != INVALID_FILE_SIZE && sz < 32768) {
-            std::string raw(sz, '\0');
-            DWORD read = 0;
-            if (ReadFile(hf, &raw[0], sz, &read, NULL)) {
-                raw.resize(read);
-                size_t pos = 0;
-                while (pos < raw.size()) {
-                    size_t nl = raw.find('\n', pos);
-                    std::string line = (nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
-                    pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+    const std::wstring path = GetAiKeysFilePath();
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL
+    );
+    bool legacyPlaintext = false;
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD size = GetFileSize(file, NULL);
+        if (size > 0 && size != INVALID_FILE_SIZE && size < 32768) {
+            std::string stored(size, '\0');
+            DWORD bytesRead = 0;
+            if (ReadFile(file, &stored[0], size, &bytesRead, NULL) && bytesRead > 0) {
+                stored.resize(bytesRead);
+                std::string clearText;
+                static const char kEncryptedHeader[] = "GUPTKEY1";
+                if (stored.size() > sizeof(kEncryptedHeader) - 1 &&
+                    stored.compare(0, sizeof(kEncryptedHeader) - 1, kEncryptedHeader) == 0) {
+                    DATA_BLOB encrypted{};
+                    encrypted.pbData = reinterpret_cast<BYTE*>(&stored[sizeof(kEncryptedHeader) - 1]);
+                    encrypted.cbData = static_cast<DWORD>(stored.size() - (sizeof(kEncryptedHeader) - 1));
+                    DATA_BLOB decrypted{};
+                    if (CryptUnprotectData(
+                            &encrypted, NULL, NULL, NULL, NULL,
+                            CRYPTPROTECT_UI_FORBIDDEN, &decrypted)) {
+                        clearText.assign(reinterpret_cast<const char*>(decrypted.pbData), decrypted.cbData);
+                        if (decrypted.pbData) {
+                            SecureZeroMemory(decrypted.pbData, decrypted.cbData);
+                            LocalFree(decrypted.pbData);
+                        }
+                    }
+                } else {
+                    clearText = stored;
+                    legacyPlaintext = true;
+                }
+
+                size_t position = 0;
+                while (position < clearText.size()) {
+                    size_t newlinePos = clearText.find('\n', position);
+                    std::string line = (newlinePos == std::string::npos)
+                        ? clearText.substr(position)
+                        : clearText.substr(position, newlinePos - position);
+                    position = (newlinePos == std::string::npos) ? clearText.size() : newlinePos + 1;
                     line = AiTrim(line);
                     if (line.rfind("openai=", 0) == 0) g_AiOpenAiKey = AiTrim(line.substr(7));
                     else if (line.rfind("gemini=", 0) == 0) g_AiGeminiKey = AiTrim(line.substr(7));
                 }
+                if (!clearText.empty()) SecureZeroMemory(clearText.data(), clearText.size());
             }
+            if (!stored.empty()) SecureZeroMemory(stored.data(), stored.size());
         }
-        CloseHandle(hf);
+        CloseHandle(file);
     }
+
     if (g_AiOpenAiKey.empty()) {
-        char buf[512] = {};
-        if (GetEnvironmentVariableA("OPENAI_API_KEY", buf, sizeof(buf)) > 0) g_AiOpenAiKey = AiTrim(buf);
+        char buffer[512] = {};
+        if (GetEnvironmentVariableA("OPENAI_API_KEY", buffer, sizeof(buffer)) > 0) {
+            g_AiOpenAiKey = AiTrim(buffer);
+            SecureZeroMemory(buffer, sizeof(buffer));
+        }
     }
     if (g_AiGeminiKey.empty()) {
-        char buf[512] = {};
-        if (GetEnvironmentVariableA("GEMINI_API_KEY", buf, sizeof(buf)) > 0) g_AiGeminiKey = AiTrim(buf);
+        char buffer[512] = {};
+        if (GetEnvironmentVariableA("GEMINI_API_KEY", buffer, sizeof(buffer)) > 0) {
+            g_AiGeminiKey = AiTrim(buffer);
+            SecureZeroMemory(buffer, sizeof(buffer));
+        }
     }
+    if (legacyPlaintext) SaveAiApiKeys();
 }
 
 static bool SaveAiApiKeys() {
-    std::wstring path = GetAiKeysFilePath();
-    std::string content = "openai=" + AiTrim(g_AiOpenAiKey) + "\r\ngemini=" + AiTrim(g_AiGeminiKey) + "\r\n";
-    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = WriteFile(hf, content.data(), (DWORD)content.size(), &written, NULL);
-    CloseHandle(hf);
-    return ok && written == content.size();
+    const std::wstring path = GetAiKeysFilePath();
+    std::string clearText =
+        "openai=" + AiTrim(g_AiOpenAiKey) + "\r\ngemini=" + AiTrim(g_AiGeminiKey) + "\r\n";
+
+    DATA_BLOB input{};
+    input.pbData = reinterpret_cast<BYTE*>(clearText.data());
+    input.cbData = static_cast<DWORD>(clearText.size());
+    DATA_BLOB encrypted{};
+    const BOOL protectedOk = CryptProtectData(
+        &input, L"GUPT API credentials", NULL, NULL, NULL,
+        CRYPTPROTECT_UI_FORBIDDEN, &encrypted
+    );
+    if (!clearText.empty()) SecureZeroMemory(clearText.data(), clearText.size());
+    if (!protectedOk) return false;
+
+    std::string stored("GUPTKEY1", 8);
+    stored.append(reinterpret_cast<const char*>(encrypted.pbData), encrypted.cbData);
+    if (encrypted.pbData) {
+        SecureZeroMemory(encrypted.pbData, encrypted.cbData);
+        LocalFree(encrypted.pbData);
+    }
+
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_WRITE, 0, NULL,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL
+    );
+    if (file == INVALID_HANDLE_VALUE) {
+        if (!stored.empty()) SecureZeroMemory(stored.data(), stored.size());
+        return false;
+    }
+    DWORD bytesWritten = 0;
+    const BOOL writeOk = WriteFile(
+        file, stored.data(), static_cast<DWORD>(stored.size()), &bytesWritten, NULL
+    );
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    const bool success = writeOk && bytesWritten == stored.size();
+    if (!stored.empty()) SecureZeroMemory(stored.data(), stored.size());
+    return success;
 }
 
 static std::string AiBase64Encode(const uint8_t* data, size_t len) {
@@ -620,6 +707,370 @@ static bool WinHttpPostBytes(const wchar_t* host, const wchar_t* path, const wch
     WinHttpCloseHandle(hConn);
     WinHttpCloseHandle(hSess);
     return true;
+}
+
+static std::wstring AiLocalAuthHeaders(const wchar_t* contentType = L"application/json") {
+    std::wstring headers = L"Authorization: Bearer " + AiUtf8ToWide(g_AiServiceToken) + L"\r\n";
+    if (contentType && *contentType) {
+        headers += L"Content-Type: ";
+        headers += contentType;
+        headers += L"\r\n";
+    }
+    return headers;
+}
+
+static bool WinHttpLocalRequest(
+    const wchar_t* method,
+    const wchar_t* path,
+    const wchar_t* headers,
+    const void* body,
+    DWORD bodyLen,
+    DWORD& outStatus,
+    std::string& outResponse,
+    std::string& outError
+) {
+    outStatus = 0;
+    outResponse.clear();
+    outError.clear();
+
+    HINTERNET session = WinHttpOpen(
+        L"GuptNativeAI/1.0",
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    );
+    if (!session) {
+        outError = "Could not initialize local AI HTTP client.";
+        return false;
+    }
+
+    WinHttpSetTimeouts(session, 3000, 5000, 120000, 120000);
+    HINTERNET connection = WinHttpConnect(session, L"127.0.0.1", 8765, 0);
+    if (!connection) {
+        outError = "Could not connect to the local AI backend.";
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    HINTERNET request = WinHttpOpenRequest(
+        connection, method, path, NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, 0
+    );
+    if (!request) {
+        outError = "Could not create local AI request.";
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    BOOL ok = WinHttpSendRequest(
+        request,
+        headers ? headers : WINHTTP_NO_ADDITIONAL_HEADERS,
+        headers ? static_cast<DWORD>(-1L) : 0,
+        const_cast<void*>(body),
+        bodyLen,
+        bodyLen,
+        0
+    );
+    if (ok) ok = WinHttpReceiveResponse(request, NULL);
+    if (!ok) {
+        char message[96] = {};
+        snprintf(message, sizeof(message), "Local AI request failed (Windows error %lu).",
+                 static_cast<unsigned long>(GetLastError()));
+        outError = message;
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    DWORD statusSize = sizeof(outStatus);
+    WinHttpQueryHeaders(
+        request,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        &outStatus,
+        &statusSize,
+        WINHTTP_NO_HEADER_INDEX
+    );
+
+    DWORD available = 0;
+    while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
+        if (outResponse.size() + available > 4 * 1024 * 1024) {
+            outError = "Local AI response exceeded the 4 MiB limit.";
+            break;
+        }
+        const size_t oldSize = outResponse.size();
+        outResponse.resize(oldSize + available);
+        DWORD bytesRead = 0;
+        if (!WinHttpReadData(request, &outResponse[oldSize], available, &bytesRead)) {
+            outResponse.resize(oldSize);
+            outError = "Could not read the local AI response.";
+            break;
+        }
+        outResponse.resize(oldSize + bytesRead);
+    }
+
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+    return outError.empty();
+}
+
+static std::string AiHttpError(const std::string& response, DWORD status) {
+    std::string detail;
+    if (ExtractJsonStringAfterKey(response, "detail", 0, detail) && !detail.empty()) {
+        return detail;
+    }
+    if (ExtractJsonStringAfterKey(response, "message", 0, detail) && !detail.empty()) {
+        return detail;
+    }
+    char message[96] = {};
+    snprintf(message, sizeof(message), "AI backend returned HTTP %lu.", static_cast<unsigned long>(status));
+    return message;
+}
+
+static bool WinHttpSubmitLocalAudio(
+    const std::string& wav,
+    const std::string& sessionId,
+    std::string& outTranscript,
+    std::string& outAnswer,
+    std::string& outError
+) {
+    outTranscript.clear();
+    outAnswer.clear();
+    outError.clear();
+    if (wav.empty() || wav.size() > 8 * 1024 * 1024 || sessionId.empty()) {
+        outError = "Audio submission is empty or exceeds the 8 MiB limit.";
+        return false;
+    }
+
+    HINTERNET session = WinHttpOpen(
+        L"GuptNativeAI/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0
+    );
+    if (!session) {
+        outError = "Could not initialize local AI WebSocket client.";
+        return false;
+    }
+    WinHttpSetTimeouts(session, 3000, 5000, 120000, 120000);
+
+    HINTERNET connection = WinHttpConnect(session, L"127.0.0.1", 8765, 0);
+    HINTERNET request = connection ? WinHttpOpenRequest(
+        connection, L"GET", L"/audio/ws", NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, 0
+    ) : NULL;
+    if (!request) {
+        outError = "Could not open the local AI audio endpoint.";
+        if (connection) WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    if (!WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0)) {
+        outError = "Windows WebSocket upgrade is unavailable.";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    const std::wstring headers = L"Authorization: Bearer " + AiUtf8ToWide(g_AiServiceToken) + L"\r\n";
+    BOOL ok = WinHttpSendRequest(
+        request, headers.c_str(), static_cast<DWORD>(-1L),
+        WINHTTP_NO_REQUEST_DATA, 0, 0, 0
+    );
+    if (ok) ok = WinHttpReceiveResponse(request, NULL);
+
+    DWORD status = 0;
+    DWORD statusSize = sizeof(status);
+    if (ok) {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status,
+            &statusSize,
+            WINHTTP_NO_HEADER_INDEX
+        );
+    }
+    if (!ok || status != 101) {
+        outError = "Local AI audio WebSocket handshake failed.";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    HINTERNET websocket = WinHttpWebSocketCompleteUpgrade(request, 0);
+    WinHttpCloseHandle(request);
+    if (!websocket) {
+        outError = "Could not complete the local AI audio WebSocket upgrade.";
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    DWORD sendResult = WinHttpWebSocketSend(
+        websocket,
+        WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+        const_cast<char*>(wav.data()),
+        static_cast<DWORD>(wav.size())
+    );
+    if (sendResult == NO_ERROR) {
+        const std::string endMessage =
+            "{\"type\":\"audio.end\",\"protocol_version\":1,\"session_id\":\"" +
+            AiJsonEscape(sessionId) + "\",\"content_type\":\"audio/wav\"}";
+        sendResult = WinHttpWebSocketSend(
+            websocket,
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+            const_cast<char*>(endMessage.data()),
+            static_cast<DWORD>(endMessage.size())
+        );
+    }
+
+    std::string response;
+    if (sendResult == NO_ERROR) {
+        char buffer[8192];
+        bool completeMessage = false;
+        while (!completeMessage && response.size() < 256 * 1024) {
+            DWORD bytesRead = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;
+            DWORD receiveResult = WinHttpWebSocketReceive(
+                websocket, buffer, sizeof(buffer), &bytesRead, &bufferType
+            );
+            if (receiveResult != NO_ERROR) {
+                outError = "Could not receive the AI audio response.";
+                break;
+            }
+            if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                outError = "AI audio connection closed before returning a result.";
+                break;
+            }
+            response.append(buffer, bytesRead);
+            completeMessage = (bufferType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE);
+        }
+        if (!completeMessage && outError.empty()) {
+            outError = "AI audio response exceeded the 256 KiB limit.";
+        }
+    } else {
+        outError = "Could not send audio to the local AI backend.";
+    }
+
+    WinHttpWebSocketClose(websocket, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0);
+    WinHttpCloseHandle(websocket);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+
+    if (!outError.empty()) return false;
+
+    std::string statusText;
+    ExtractJsonStringAfterKey(response, "status", 0, statusText);
+    if (statusText != "completed") {
+        if (statusText == "ignored") {
+            ExtractJsonStringAfterKey(response, "transcript", 0, outTranscript);
+            outError = "No actionable question was detected in the transcript.";
+        } else {
+            ExtractJsonStringAfterKey(response, "message", 0, outError);
+            if (outError.empty()) outError = "AI audio processing failed.";
+        }
+        return false;
+    }
+
+    if (!ExtractJsonStringAfterKey(response, "transcript", 0, outTranscript) ||
+        !ExtractJsonStringAfterKey(response, "response", 0, outAnswer)) {
+        outError = "AI audio response was missing its transcript or answer.";
+        return false;
+    }
+    return true;
+}
+
+static void CreateAiSessionAsync(HWND hWnd) {
+    g_AiSessionReady = false;
+    const std::string oldSession = g_AiSessionId;
+    g_AiSessionId.clear();
+    std::thread([hWnd, oldSession]() {
+        auto* result = new AiSessionResult();
+        DWORD status = 0;
+        std::string response, error;
+        const std::wstring auth = AiLocalAuthHeaders();
+
+        if (!oldSession.empty()) {
+            const std::wstring deletePath = L"/sessions/" + AiUtf8ToWide(oldSession);
+            DWORD ignoredStatus = 0;
+            std::string ignoredResponse, ignoredError;
+            WinHttpLocalRequest(L"DELETE", deletePath.c_str(), auth.c_str(), nullptr, 0,
+                                ignoredStatus, ignoredResponse, ignoredError);
+        }
+
+        const std::string body = "{\"resume\":\"\",\"job_description\":\"\",\"instructions\":\"\"}";
+        if (!WinHttpLocalRequest(L"POST", L"/sessions", auth.c_str(), body.data(),
+                                 static_cast<DWORD>(body.size()), status, response, error)) {
+            result->error = error;
+        } else if (status != 201 ||
+                   !ExtractJsonStringAfterKey(response, "session_id", 0, result->sessionId) ||
+                   result->sessionId.empty()) {
+            result->error = AiHttpError(response, status);
+        } else {
+            result->ok = true;
+        }
+
+        if (IsWindow(hWnd)) {
+            PostMessageW(hWnd, WM_APP_AI_SESSION_READY, 0, reinterpret_cast<LPARAM>(result));
+        } else {
+            delete result;
+        }
+    }).detach();
+}
+
+static void ConfigureAiProviderAsync(HWND hWnd) {
+    const std::string provider = GetAiProviderName(g_AiProviderIdx);
+    const std::string model = GetAiCurrentModelName();
+    const std::string apiKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
+    const std::string sttKey = g_AiOpenAiKey;
+    if (apiKey.empty()) {
+        g_AiProviderReady = false;
+        g_AiStatusIsError = true;
+        g_AiLastStatus = (g_AiProviderIdx == 1)
+            ? "Add your Gemini API key using API Keys."
+            : "Add your OpenAI API key using API Keys.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
+    }
+
+    g_AiProviderReady = false;
+    g_AiStatusIsError = false;
+    g_AiLastStatus = "Configuring AI provider...";
+    InvalidateRect(hWnd, NULL, FALSE);
+
+    std::thread([hWnd, provider, model, apiKey, sttKey]() {
+        auto* result = new AiAsyncResult();
+        const std::string body =
+            "{\"provider\":\"" + AiJsonEscape(provider) +
+            "\",\"model\":\"" + AiJsonEscape(model) +
+            "\",\"api_key\":\"" + AiJsonEscape(apiKey) +
+            "\",\"stt_api_key\":\"" + AiJsonEscape(sttKey) + "\"}";
+        const std::wstring headers = AiLocalAuthHeaders();
+        DWORD status = 0;
+        std::string response, error;
+        if (!WinHttpLocalRequest(L"POST", L"/config/provider", headers.c_str(),
+                                 body.data(), static_cast<DWORD>(body.size()),
+                                 status, response, error)) {
+            result->error = error;
+        } else if (status != 200) {
+            result->error = AiHttpError(response, status);
+        } else {
+            result->ok = true;
+            result->text = "AI provider ready";
+        }
+
+        if (IsWindow(hWnd)) {
+            PostMessageW(hWnd, WM_APP_AI_PROVIDER_READY, 0, reinterpret_cast<LPARAM>(result));
+        } else {
+            delete result;
+        }
+    }).detach();
 }
 
 static bool ExtractAiReply(const std::string& resp, int providerIdx, DWORD status, std::string& outText, std::string& outErr) {
@@ -1136,6 +1587,15 @@ static bool FileExistsA(const std::string& path) {
 }
 
 static HANDLE LaunchEmbeddedAiPanel(HWND hParentWnd) {
+    // Use the native AI panel by default. The separately packaged Tkinter
+    // companion has a different layout and hides the native provider/model/API UI.
+    // Set GUPT_AI_PANEL_MODE=companion to opt into that alternate panel.
+    char panelMode[32] = {};
+    DWORD panelModeLen = GetEnvironmentVariableA("GUPT_AI_PANEL_MODE", panelMode, sizeof(panelMode));
+    if (panelModeLen == 0 || panelModeLen >= sizeof(panelMode) ||
+        strcmp(panelMode, "companion") != 0) {
+        return NULL;
+    }
     RECT rc{};
     GetClientRect(hParentWnd, &rc);
     g_WinW = (std::max)(1, (int)(rc.right - rc.left));
@@ -1312,7 +1772,10 @@ static void RunHostMode() {
     core::input::InputInjector injector;
     core::capture::ScreenCapturer capturer;
     if (!capturer.Initialize()) {
-        MessageBoxA(NULL, "GUPT could not initialize desktop capture. Remote hosting cannot start.", "GUPT Host Error", MB_OK | MB_ICONERROR);
+        const std::string detail = capturer.GetLastError();
+        const std::string message = "GUPT could not initialize desktop capture. Remote hosting cannot start.\r\n\r\n" +
+            (detail.empty() ? std::string("No additional diagnostic information is available.") : detail);
+        MessageBoxA(NULL, message.c_str(), "GUPT Host Error", MB_OK | MB_ICONERROR);
         return;
     }
     RECT capturedMonitorBounds{};
@@ -2359,6 +2822,7 @@ static bool ShowAiApiKeysDialog(HWND hParent) {
     if (st.accepted) {
         g_AiStatusIsError = false;
         g_AiLastStatus = "API key saved";
+        if (g_AiSessionReady.load()) ConfigureAiProviderAsync(hParent);
         InvalidateRect(hParent, NULL, FALSE);
     }
     return st.accepted;
@@ -2398,17 +2862,32 @@ static void AttachAiScreenshot(HWND hWnd) {
     InvalidateRect(hWnd, NULL, FALSE);
 }
 
+static std::string AiUrlEncode(const std::string& value) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (unsigned char c : value) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            encoded.push_back(static_cast<char>(c));
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(hex[(c >> 4) & 0x0F]);
+            encoded.push_back(hex[c & 0x0F]);
+        }
+    }
+    return encoded;
+}
+
 static void SendAiPrompt(HWND hWnd) {
-    if (!hWnd || !IsWindow(hWnd)) return;
-    if (g_AiBusy.load()) return;
+    if (!hWnd || !IsWindow(hWnd) || g_AiBusy.load()) return;
 
     std::string prompt;
     if (g_hAiPromptEdit && IsWindow(g_hAiPromptEdit)) {
         int len = GetWindowTextLengthW(g_hAiPromptEdit);
         if (len > 0) {
-            std::wstring wbuf((size_t)len + 1, L'\0');
+            std::wstring wbuf(static_cast<size_t>(len) + 1, L'\0');
             int copied = GetWindowTextW(g_hAiPromptEdit, &wbuf[0], len + 1);
-            wbuf.resize((size_t)(copied > 0 ? copied : 0));
+            wbuf.resize(static_cast<size_t>(copied > 0 ? copied : 0));
             prompt = AiTrim(AiWideToUtf8(wbuf));
         }
     }
@@ -2419,28 +2898,40 @@ static void SendAiPrompt(HWND hWnd) {
         InvalidateRect(hWnd, NULL, FALSE);
         return;
     }
-    if (prompt.empty() && !g_AiAttachedJpeg.empty()) {
-        prompt = "Analyze this screenshot and explain what is on screen or answer any visible question.";
+    if (!g_AiSessionReady.load() || g_AiSessionId.empty()) {
+        g_AiStatusIsError = true;
+        g_AiLastStatus = "AI backend is starting. Please try again when it is connected.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
     }
 
-    std::string apiKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
+    const std::string apiKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
     if (apiKey.empty()) {
         ShowAiApiKeysDialog(hWnd);
-        apiKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
-        if (apiKey.empty()) {
-            g_AiStatusIsError = true;
-            g_AiLastStatus = (g_AiProviderIdx == 1) ? "Gemini API key required" : "OpenAI API key required";
-            InvalidateRect(hWnd, NULL, FALSE);
-            return;
-        }
+        const std::string savedKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
+        if (savedKey.empty()) return;
+        ConfigureAiProviderAsync(hWnd);
+        g_AiLastStatus = "Configuring provider. Press Send again when ready.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
+    }
+    if (!g_AiProviderReady.load()) {
+        ConfigureAiProviderAsync(hWnd);
+        g_AiLastStatus = "Configuring AI provider. Press Send again when ready.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
     }
 
-    std::vector<uint8_t> shotJpeg = std::move(g_AiAttachedJpeg);
+    if (prompt.empty()) {
+        prompt = "Analyze this screenshot and identify the visible problem or content.";
+    }
+
+    std::vector<uint8_t> screenshot = std::move(g_AiAttachedJpeg);
+    const std::string sessionId = g_AiSessionId;
+    const bool hasScreenshot = !screenshot.empty();
     g_AiAttachedW = 0;
     g_AiAttachedH = 0;
-
-    std::vector<AiChatTurn> historySnapshot = g_AiMessages;
-    g_AiMessages.push_back(AiChatTurn{"user", prompt, !shotJpeg.empty()});
+    g_AiMessages.push_back(AiChatTurn{"user", prompt, hasScreenshot});
     if (g_hAiPromptEdit && IsWindow(g_hAiPromptEdit)) {
         SetWindowTextW(g_hAiPromptEdit, L"");
         InvalidateRect(g_hAiPromptEdit, NULL, TRUE);
@@ -2449,85 +2940,56 @@ static void SendAiPrompt(HWND hWnd) {
     g_AiFallbackTab = 1;
     g_AiBusy = true;
     g_AiStatusIsError = false;
-    g_AiLastStatus = "Thinking...";
+    g_AiLastStatus = hasScreenshot ? "Analyzing remote screenshot..." : "Thinking...";
     SyncAiOutputEditText(hWnd);
 
-    int prov = g_AiProviderIdx;
-    std::string model = GetAiCurrentModelName();
-
-    std::thread([hWnd, prov, model, apiKey, prompt, historySnapshot, shotJpeg]() {
-        auto* res = new AiAsyncResult();
-        std::string b64 = shotJpeg.empty() ? std::string() : AiBase64Encode(shotJpeg.data(), shotJpeg.size());
-
-        std::string body;
-        std::wstring host, path, headers;
-
-        if (prov == 1) {
-            // Gemini generateContent
-            body = "{\"contents\":[";
-            bool firstTurn = true;
-            size_t startIdx = historySnapshot.size() > 8 ? historySnapshot.size() - 8 : 0;
-            for (size_t i = startIdx; i < historySnapshot.size(); ++i) {
-                if (!firstTurn) body += ",";
-                firstTurn = false;
-                const char* gRole = (historySnapshot[i].role == "assistant") ? "model" : "user";
-                body += "{\"role\":\""; body += gRole;
-                body += "\",\"parts\":[{\"text\":\""; body += AiJsonEscape(historySnapshot[i].text);
-                body += "\"}]}";
-            }
-            if (!firstTurn) body += ",";
-            body += "{\"role\":\"user\",\"parts\":[{\"text\":\"";
-            body += AiJsonEscape(prompt);
-            body += "\"}";
-            if (!b64.empty()) {
-                body += ",{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":\"";
-                body += b64;
-                body += "\"}}";
-            }
-            body += "]}]}";
-
-            host = L"generativelanguage.googleapis.com";
-            path = L"/v1beta/models/" + AiUtf8ToWide(model) + L":generateContent?key=" + AiUtf8ToWide(apiKey);
-            headers = L"Content-Type: application/json\r\n";
-        } else {
-            // OpenAI chat/completions
-            body = "{\"model\":\""; body += AiJsonEscape(model);
-            body += "\",\"messages\":[{\"role\":\"system\",\"content\":\"You are Gupt AI, a helpful technical assistant embedded in Gupt Remote Desktop. Keep answers clear and practical.\"}";
-            size_t startIdx = historySnapshot.size() > 8 ? historySnapshot.size() - 8 : 0;
-            for (size_t i = startIdx; i < historySnapshot.size(); ++i) {
-                body += ",{\"role\":\""; body += AiJsonEscape(historySnapshot[i].role);
-                body += "\",\"content\":\""; body += AiJsonEscape(historySnapshot[i].text);
-                body += "\"}";
-            }
-            body += ",{\"role\":\"user\",\"content\":";
-            if (b64.empty()) {
-                body += "\""; body += AiJsonEscape(prompt); body += "\"";
-            } else {
-                body += "[{\"type\":\"text\",\"text\":\""; body += AiJsonEscape(prompt);
-                body += "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,";
-                body += b64;
-                body += "\"}}]";
-            }
-            body += "}]}";
-
-            host = L"api.openai.com";
-            path = L"/v1/chat/completions";
-            headers = L"Content-Type: application/json\r\nAuthorization: Bearer " + AiUtf8ToWide(apiKey) + L"\r\n";
-        }
-
+    std::thread([hWnd, prompt, sessionId, screenshot = std::move(screenshot)]() mutable {
+        auto* result = new AiAsyncResult();
         DWORD status = 0;
-        std::string rawResp, netErr;
-        if (!WinHttpPostBytes(host.c_str(), path.c_str(), headers.c_str(), body.data(), (DWORD)body.size(), status, rawResp, netErr)) {
-            res->ok = false;
-            res->error = netErr;
+        std::string response, error;
+        const std::wstring headers = AiLocalAuthHeaders(
+            screenshot.empty() ? L"application/json" : L"image/jpeg"
+        );
+
+        if (screenshot.empty()) {
+            const std::string body =
+                "{\"session_id\":\"" + AiJsonEscape(sessionId) +
+                "\",\"source\":\"chat\",\"text\":\"" + AiJsonEscape(prompt) +
+                "\",\"final\":true}";
+            if (!WinHttpLocalRequest(L"POST", L"/orchestrate", headers.c_str(),
+                                     body.data(), static_cast<DWORD>(body.size()),
+                                     status, response, error)) {
+                result->error = error;
+            } else if (status != 200) {
+                result->error = AiHttpError(response, status);
+            } else if (!ExtractJsonStringAfterKey(response, "response", 0, result->text)) {
+                result->error = "The AI backend returned an empty response.";
+            } else {
+                result->ok = true;
+            }
         } else {
-            res->ok = ExtractAiReply(rawResp, prov, status, res->text, res->error);
+            const std::string path =
+                "/screenshots/analyze?session_id=" + AiUrlEncode(sessionId) +
+                "&question=" + AiUrlEncode(prompt);
+            const std::wstring widePath = AiUtf8ToWide(path);
+            if (!WinHttpLocalRequest(L"POST", widePath.c_str(), headers.c_str(),
+                                     screenshot.data(), static_cast<DWORD>(screenshot.size()),
+                                     status, response, error)) {
+                result->error = error;
+            } else if (status != 200) {
+                result->error = AiHttpError(response, status);
+            } else if (!ExtractJsonStringAfterKey(response, "response", 0, result->text)) {
+                result->error = "The vision agent returned an empty response.";
+            } else {
+                result->ok = true;
+            }
         }
 
+        if (!response.empty()) SecureZeroMemory(response.data(), response.size());
         if (IsWindow(hWnd)) {
-            PostMessageW(hWnd, WM_APP_AI_RESPONSE, 0, reinterpret_cast<LPARAM>(res));
+            PostMessageW(hWnd, WM_APP_AI_RESPONSE, 0, reinterpret_cast<LPARAM>(result));
         } else {
-            delete res;
+            delete result;
         }
     }).detach();
 }
@@ -2536,117 +2998,138 @@ static void ToggleAiMicCapture(HWND hWnd) {
     if (g_AiMicRecording.load()) {
         g_AiMicStop = true;
         g_AiStatusIsError = false;
-        g_AiLastStatus = "Transcribing audio...";
+        g_AiLastStatus = "Transcribing and generating an answer...";
         InvalidateRect(hWnd, NULL, FALSE);
         return;
     }
-    if (g_AiOpenAiKey.empty()) {
-        ShowAiApiKeysDialog(hWnd);
-        if (g_AiOpenAiKey.empty()) {
-            g_AiStatusIsError = true;
-            g_AiLastStatus = "OpenAI API key needed for Mic transcription";
-            InvalidateRect(hWnd, NULL, FALSE);
-            return;
-        }
+
+    if (!g_AiSessionReady.load() || g_AiSessionId.empty()) {
+        g_AiStatusIsError = true;
+        g_AiLastStatus = "AI backend is not ready yet.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
     }
+
+    const std::string selectedKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
+    if (selectedKey.empty()) {
+        ShowAiApiKeysDialog(hWnd);
+        const std::string savedKey = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
+        if (savedKey.empty()) return;
+        ConfigureAiProviderAsync(hWnd);
+        g_AiLastStatus = "Configuring provider. Start the microphone again when ready.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
+    }
+    if (!g_AiProviderReady.load()) {
+        ConfigureAiProviderAsync(hWnd);
+        g_AiLastStatus = "Configuring AI provider. Start the microphone again when ready.";
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
+    }
+
     if (g_AiMicThread.joinable()) g_AiMicThread.join();
 
-    int srcIdx = g_AiAudioSourceIdx;
-    bool useMic = (srcIdx != 1);
-    bool useSys = (srcIdx != 0);
-    std::string apiKey = g_AiOpenAiKey;
+    const int sourceIndex = g_AiAudioSourceIdx;
+    const bool useMic = (sourceIndex != 1);
+    const bool useSystemAudio = (sourceIndex != 0);
+    const std::string sessionId = g_AiSessionId;
     g_AiMicStop = false;
     g_AiMicRecording = true;
+    g_AiBusy = true;
     g_AiStatusIsError = false;
-    g_AiLastStatus = "Listening... click Mic again to transcribe";
+    g_AiLastStatus = "Listening... click Mic again to stop and send";
     InvalidateRect(hWnd, NULL, FALSE);
 
-    g_AiMicThread = std::thread([hWnd, useMic, useSys, apiKey]() {
-        gupt::core::recording::AudioCapture cap;
-        auto* res = new AiAsyncResult();
-        if (!cap.Start(useMic, useSys)) {
+    g_AiMicThread = std::thread([hWnd, useMic, useSystemAudio, sessionId]() {
+        gupt::core::recording::AudioCapture capture;
+        auto* result = new AiAsyncResult();
+
+        auto postResult = [&]() {
+            if (IsWindow(hWnd)) {
+                PostMessageW(hWnd, WM_APP_AI_TRANSCRIPT, 0, reinterpret_cast<LPARAM>(result));
+            } else {
+                delete result;
+            }
+        };
+
+        if (!capture.Start(useMic, useSystemAudio)) {
             g_AiMicRecording = false;
-            res->ok = false;
-            res->error = cap.Notes().empty() ? "Microphone unavailable" : cap.Notes();
-            if (IsWindow(hWnd)) PostMessageW(hWnd, WM_APP_AI_TRANSCRIPT, 0, reinterpret_cast<LPARAM>(res));
-            else delete res;
+            result->ok = false;
+            result->error = capture.Notes().empty() ? "Microphone unavailable" : capture.Notes();
+            postResult();
             return;
         }
 
-        // Capture 48 kHz stereo in 20 ms chunks and downsample 3:1 to 16 kHz mono PCM (max 90s)
-        const uint32_t kChunkFrames = 960;
-        std::vector<int16_t> stereo(kChunkFrames * 2);
+        // Capture 48 kHz stereo in 20 ms chunks and downsample to 16 kHz mono PCM.
+        const uint32_t chunkFrames = 960;
+        std::vector<int16_t> stereo(chunkFrames * 2);
         std::vector<int16_t> mono16k;
-        const size_t kMaxSamples = 16000 * 90;
-        cap.Flush();
-        while (!g_AiMicStop.load() && mono16k.size() < kMaxSamples) {
+        const size_t maxSamples = 16000 * 90;
+        capture.Flush();
+        while (!g_AiMicStop.load() && mono16k.size() < maxSamples) {
             Sleep(20);
-            cap.Pull(stereo.data(), kChunkFrames);
-            for (uint32_t i = 0; i + 2 < kChunkFrames; i += 3) {
+            capture.Pull(stereo.data(), chunkFrames);
+            for (uint32_t i = 0; i + 2 < chunkFrames; i += 3) {
                 int32_t sum = 0;
                 for (int k = 0; k < 3; ++k) {
-                    sum += ((int32_t)stereo[(i + k) * 2] + (int32_t)stereo[(i + k) * 2 + 1]) / 2;
+                    sum += (static_cast<int32_t>(stereo[(i + k) * 2]) +
+                            static_cast<int32_t>(stereo[(i + k) * 2 + 1])) / 2;
                 }
                 mono16k.push_back(static_cast<int16_t>(sum / 3));
             }
         }
-        cap.Stop();
+        capture.Stop();
         g_AiMicRecording = false;
+        g_AiMicStop = false;
 
         if (mono16k.size() < 3200) {
-            res->ok = false;
-            res->error = "Audio too short";
-            if (IsWindow(hWnd)) PostMessageW(hWnd, WM_APP_AI_TRANSCRIPT, 0, reinterpret_cast<LPARAM>(res));
-            else delete res;
+            result->ok = false;
+            result->error = "Audio too short. Please record a longer question.";
+            postResult();
             return;
         }
 
-        // Build 16 kHz mono 16-bit WAV
-        uint32_t pcmBytes = static_cast<uint32_t>(mono16k.size() * sizeof(int16_t));
-        uint32_t riffSize = 36 + pcmBytes;
-        uint32_t sampleRate = 16000, byteRate = 32000;
-        uint16_t fmt = 1, ch = 1, align = 2, bps = 16;
-        uint32_t fmtLen = 16;
+        // Build 16 kHz mono 16-bit WAV for the Common v1 batch-audio contract.
+        const uint32_t pcmBytes = static_cast<uint32_t>(mono16k.size() * sizeof(int16_t));
+        const uint32_t riffSize = 36 + pcmBytes;
+        const uint32_t sampleRate = 16000;
+        const uint32_t byteRate = 32000;
+        const uint16_t format = 1, channels = 1, blockAlign = 2, bitsPerSample = 16;
+        const uint32_t formatLength = 16;
         std::string wav;
         wav.reserve(44 + pcmBytes);
-        auto app = [&](const void* p, size_t n) { wav.append(reinterpret_cast<const char*>(p), n); };
-        app("RIFF", 4); app(&riffSize, 4); app("WAVE", 4);
-        app("fmt ", 4); app(&fmtLen, 4); app(&fmt, 2); app(&ch, 2); app(&sampleRate, 4); app(&byteRate, 4); app(&align, 2); app(&bps, 2);
-        app("data", 4); app(&pcmBytes, 4); app(mono16k.data(), pcmBytes);
+        auto append = [&](const void* data, size_t size) {
+            wav.append(reinterpret_cast<const char*>(data), size);
+        };
+        append("RIFF", 4);
+        append(&riffSize, 4);
+        append("WAVE", 4);
+        append("fmt ", 4);
+        append(&formatLength, 4);
+        append(&format, 2);
+        append(&channels, 2);
+        append(&sampleRate, 4);
+        append(&byteRate, 4);
+        append(&blockAlign, 2);
+        append(&bitsPerSample, 2);
+        append("data", 4);
+        append(&pcmBytes, 4);
+        append(mono16k.data(), pcmBytes);
 
-        const std::string boundary = "----GuptBoundary7MA4YWxkTrZu0gW";
-        std::string body;
-        body.reserve(wav.size() + 512);
-        body += "--" + boundary + "\r\n";
-        body += "Content-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n";
-        body += "--" + boundary + "\r\n";
-        body += "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
-        body += wav;
-        body += "\r\n--" + boundary + "--\r\n";
-
-        std::wstring headers = L"Content-Type: multipart/form-data; boundary=" + AiUtf8ToWide(boundary) +
-                               L"\r\nAuthorization: Bearer " + AiUtf8ToWide(apiKey) + L"\r\n";
-        DWORD status = 0;
-        std::string rawResp, netErr;
-        if (!WinHttpPostBytes(L"api.openai.com", L"/v1/audio/transcriptions", headers.c_str(), body.data(), (DWORD)body.size(), status, rawResp, netErr)) {
-            res->ok = false;
-            res->error = netErr;
-        } else if (status >= 400 || status == 0) {
-            std::string dummy;
-            ExtractAiReply(rawResp, 0, status, dummy, res->error);
-            res->ok = false;
+        std::string transcript, answer, error;
+        if (WinHttpSubmitLocalAudio(wav, sessionId, transcript, answer, error)) {
+            result->ok = true;
+            result->hasTranscript = true;
+            result->transcript = std::move(transcript);
+            result->text = std::move(answer);
         } else {
-            if (ExtractJsonStringAfterKey(rawResp, "text", 0, res->text)) {
-                res->text = AiTrim(res->text);
-                res->ok = !res->text.empty();
-                if (!res->ok) res->error = "No speech detected";
-            } else {
-                res->ok = false;
-                res->error = "Could not parse transcript";
-            }
+            result->ok = false;
+            result->hasTranscript = !transcript.empty();
+            result->transcript = std::move(transcript);
+            result->error = error.empty() ? "Audio processing failed." : error;
         }
-        if (IsWindow(hWnd)) PostMessageW(hWnd, WM_APP_AI_TRANSCRIPT, 0, reinterpret_cast<LPARAM>(res));
-        else delete res;
+        if (!wav.empty()) SecureZeroMemory(wav.data(), wav.size());
+        postResult();
     });
 }
 
@@ -2680,9 +3163,11 @@ static void HandleAiDropdownPopup(HWND hWnd, int idx) {
         g_AiModelIdx = 0;
         g_AiStatusIsError = false;
         g_AiLastStatus.clear();
+        if (g_AiSessionReady.load()) ConfigureAiProviderAsync(hWnd);
         InvalidateRect(hWnd, NULL, FALSE);
     } else if (cmd >= 1100 && cmd < 1120) {
         g_AiModelIdx = cmd - 1100;
+        if (g_AiSessionReady.load()) ConfigureAiProviderAsync(hWnd);
         InvalidateRect(hWnd, NULL, FALSE);
     } else if (cmd >= 1200 && cmd <= 1202) {
         g_AiAudioSourceIdx = cmd - 1200;
@@ -3181,6 +3666,45 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_AiChildHwnd = NULL;
             g_AiChildProcess = LaunchEmbeddedAiPanel(hWnd);
         }
+        g_AiProviderReady = false;
+        g_AiSessionReady = false;
+        g_AiSessionId.clear();
+        g_AiMessages.clear();
+        g_AiTranscriptText.clear();
+        CreateAiSessionAsync(hWnd);
+        return 0;
+    }
+    case WM_APP_AI_SESSION_READY: {
+        AiSessionResult* result = reinterpret_cast<AiSessionResult*>(lp);
+        if (result) {
+            if (result->ok && !result->sessionId.empty()) {
+                g_AiSessionId = result->sessionId;
+                g_AiSessionReady = true;
+                g_AiStatusIsError = false;
+                g_AiLastStatus = "AI session ready";
+                const std::string key = (g_AiProviderIdx == 1) ? g_AiGeminiKey : g_AiOpenAiKey;
+                if (!key.empty()) ConfigureAiProviderAsync(hWnd);
+                else g_AiLastStatus = "AI session ready · add an API key";
+            } else {
+                g_AiSessionReady = false;
+                g_AiStatusIsError = true;
+                g_AiLastStatus = result->error.empty() ? "Could not create AI session." : result->error;
+            }
+            delete result;
+        }
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_APP_AI_PROVIDER_READY: {
+        AiAsyncResult* result = reinterpret_cast<AiAsyncResult*>(lp);
+        if (result) {
+            g_AiProviderReady = result->ok;
+            g_AiStatusIsError = !result->ok;
+            g_AiLastStatus = result->ok ? "AI backend ready" :
+                (result->error.empty() ? "Could not configure AI provider." : result->error);
+            delete result;
+        }
+        InvalidateRect(hWnd, NULL, FALSE);
         return 0;
     }
     case WM_APP_AI_RESPONSE: {
@@ -3203,33 +3727,40 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_AI_TRANSCRIPT: {
-        AiAsyncResult* res = reinterpret_cast<AiAsyncResult*>(lp);
-        if (res) {
-            if (res->ok && !res->text.empty()) {
+        AiAsyncResult* result = reinterpret_cast<AiAsyncResult*>(lp);
+        g_AiBusy = false;
+        if (result) {
+            if (result->hasTranscript && !result->transcript.empty()) {
                 if (!g_AiTranscriptText.empty()) g_AiTranscriptText += "\n\n";
-                g_AiTranscriptText += res->text;
-                if (g_hAiPromptEdit && IsWindow(g_hAiPromptEdit)) {
-                    int curLen = GetWindowTextLengthW(g_hAiPromptEdit);
-                    std::wstring cur;
-                    if (curLen > 0) {
-                        cur.resize((size_t)curLen + 1, L'\0');
-                        int c = GetWindowTextW(g_hAiPromptEdit, &cur[0], curLen + 1);
-                        cur.resize((size_t)(c > 0 ? c : 0));
-                        if (!cur.empty()) cur += L" ";
-                    }
-                    cur += AiUtf8ToWide(res->text);
-                    SetWindowTextW(g_hAiPromptEdit, cur.c_str());
-                    InvalidateRect(g_hAiPromptEdit, NULL, TRUE);
+                g_AiTranscriptText += result->transcript;
+                g_AiMessages.push_back(AiChatTurn{"user", result->transcript, false});
+                if (result->ok && !result->text.empty()) {
+                    g_AiMessages.push_back(AiChatTurn{"assistant", result->text, false});
+                    g_AiStatusIsError = false;
+                    g_AiLastStatus = "Ready";
+                } else {
+                    const std::string message = result->error.empty()
+                        ? "The transcript did not contain an actionable question."
+                        : result->error;
+                    g_AiMessages.push_back(AiChatTurn{"assistant", "[Notice] " + message, false});
+                    g_AiStatusIsError = !result->error.empty();
+                    g_AiLastStatus = message;
                 }
+            } else if (result->ok && !result->text.empty()) {
+                g_AiMessages.push_back(AiChatTurn{"assistant", result->text, false});
                 g_AiStatusIsError = false;
-                g_AiLastStatus = "Transcript added — edit or press Send";
+                g_AiLastStatus = "Ready";
             } else {
+                const std::string message = result->error.empty() ? "Transcription failed" : result->error;
+                g_AiMessages.push_back(AiChatTurn{"assistant", "[Error] " + message, false});
                 g_AiStatusIsError = true;
-                g_AiLastStatus = res->error.empty() ? "Transcription failed" : res->error;
+                g_AiLastStatus = message;
             }
-            delete res;
+            delete result;
         }
+        g_AiFallbackTab = 1;
         SyncAiOutputEditText(hWnd);
+        InvalidateRect(hWnd, NULL, FALSE);
         return 0;
     }
     case WM_CTLCOLOREDIT: {
@@ -3532,12 +4063,15 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_AiAttachedJpeg.clear();
                     g_AiAttachedW = 0; g_AiAttachedH = 0;
                     g_AiStatusIsError = false;
-                    g_AiLastStatus.clear();
+                    g_AiLastStatus = "Starting a new AI conversation...";
+                    g_AiSessionReady = false;
+                    g_AiProviderReady = false;
                     if (g_hAiPromptEdit && IsWindow(g_hAiPromptEdit)) {
                         SetWindowTextW(g_hAiPromptEdit, L"");
                         InvalidateRect(g_hAiPromptEdit, NULL, TRUE);
                     }
                     SyncAiOutputEditText(hWnd);
+                    CreateAiSessionAsync(hWnd);
                     return 0;
                 }
                 if (PtInRect(&g_AiApiKeyBtnRect, pt)) {
@@ -3892,6 +4426,8 @@ static void RunClientMode(HINSTANCE hInst) {
 
     gupt::core::lifecycle::BackendProcessManager backendMgr;
     if (g_EnableAiPanel) {
+        g_AiServiceToken = gupt::core::lifecycle::BackendProcessManager::GenerateRandomHexToken(32);
+        SetEnvironmentVariableA("GUPT_SERVICE_TOKEN", g_AiServiceToken.c_str());
         g_BackendMgr = &backendMgr;
         backendMgr.SetStatusCallback([hWnd](gupt::core::lifecycle::BackendState st, const std::string& msg) {
             {
@@ -3935,6 +4471,12 @@ static void RunClientMode(HINSTANCE hInst) {
         g_AiChildProcess = NULL;
     }
     backendMgr.Stop();
+    SetEnvironmentVariableA("GUPT_SERVICE_TOKEN", NULL);
+    if (!g_AiServiceToken.empty()) SecureZeroMemory(g_AiServiceToken.data(), g_AiServiceToken.size());
+    g_AiServiceToken.clear();
+    g_AiSessionId.clear();
+    g_AiSessionReady = false;
+    g_AiProviderReady = false;
     g_BackendMgr = nullptr;
     ipcBridge.Stop();
 }

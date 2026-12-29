@@ -4,6 +4,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <vector>
+#include <string>
 #include <cstdint>
 #include "../../Shared/Protocol.h"
 
@@ -19,6 +20,7 @@ public:
     ~ScreenCapturer();
 
     bool Initialize();
+    const std::string& GetLastError() const { return m_LastError; }
     void Reset();
     bool GetDesktopBounds(RECT& outBounds) const;
     bool CaptureNextFrame(std::vector<uint8_t>& outPixels, uint32_t& outWidth, uint32_t& outHeight);
@@ -36,6 +38,7 @@ private:
     RECT m_DesktopBounds = { 0, 0, 0, 0 };
     RECT m_LastDirtyBounds = { 0, 0, 0, 0 };
     bool m_HasLastDirtyBounds = false;
+    std::string m_LastError;
 };
 
 } // namespace capture
