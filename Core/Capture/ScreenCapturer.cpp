@@ -1,5 +1,6 @@
 #include "ScreenCapturer.h"
 #include <iostream>
+#include <cstdio>
 #include <wincodec.h>
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -8,6 +9,12 @@
 namespace gupt {
 namespace core {
 namespace capture {
+
+static std::string HResultText(HRESULT hr) {
+    char value[16] = {};
+    sprintf_s(value, sizeof(value), "0x%08lX", static_cast<unsigned long>(hr));
+    return value;
+}
 
 static void UnionDirtyRect(RECT& bounds, bool& hasBounds, const RECT& r, uint32_t width, uint32_t height) {
     RECT clipped = r;
@@ -45,23 +52,115 @@ void ScreenCapturer::Reset() {
 
 bool ScreenCapturer::Initialize() {
     Reset();
-    D3D_FEATURE_LEVEL fl;
-    if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &m_Device, &fl, &m_DeviceContext))) return false;
-    if (!m_Device) return false;
-    ComPtr<IDXGIDevice> dxgiDevice; if (FAILED(m_Device.As(&dxgiDevice))) return false;
-    ComPtr<IDXGIAdapter> adapter; if (FAILED(dxgiDevice->GetParent(IID_PPV_ARGS(&adapter)))) return false;
-    ComPtr<IDXGIOutput> output; if (FAILED(adapter->EnumOutputs(0, &output))) return false;
-    DXGI_OUTPUT_DESC outputDesc{};
-    if (FAILED(output->GetDesc(&outputDesc)) || !outputDesc.AttachedToDesktop) return false;
-    const RECT desktopBounds = outputDesc.DesktopCoordinates;
-    if (desktopBounds.right <= desktopBounds.left || desktopBounds.bottom <= desktopBounds.top) return false;
+    m_LastError.clear();
 
-    ComPtr<IDXGIOutput1> output1; if (FAILED(output.As(&output1))) return false;
-    if (FAILED(output1->DuplicateOutput(m_Device.Get(), &m_DeskDupl))) return false;
-    DXGI_OUTDUPL_DESC desc; m_DeskDupl->GetDesc(&desc);
-    m_Width = desc.ModeDesc.Width; m_Height = desc.ModeDesc.Height;
-    m_DesktopBounds = desktopBounds;
-    return true;
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        m_LastError = "CreateDXGIFactory1 failed (" + HResultText(hr) + ").";
+        return false;
+    }
+
+    HRESULT lastError = DXGI_ERROR_NOT_FOUND;
+    bool foundAttachedOutput = false;
+
+    // The monitor can be connected to a different GPU than the default adapter
+    // (common on laptops with integrated and discrete graphics). Create the D3D
+    // device on the same adapter that owns each attached output before duplicating it.
+    for (UINT adapterIndex = 0; ; ++adapterIndex) {
+        ComPtr<IDXGIAdapter1> adapter;
+        hr = factory->EnumAdapters1(adapterIndex, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(hr)) {
+            lastError = hr;
+            continue;
+        }
+
+        for (UINT outputIndex = 0; ; ++outputIndex) {
+            ComPtr<IDXGIOutput> output;
+            hr = adapter->EnumOutputs(outputIndex, &output);
+            if (hr == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(hr)) {
+                lastError = hr;
+                continue;
+            }
+
+            DXGI_OUTPUT_DESC outputDesc{};
+            hr = output->GetDesc(&outputDesc);
+            if (FAILED(hr)) {
+                lastError = hr;
+                continue;
+            }
+            if (!outputDesc.AttachedToDesktop) continue;
+
+            const RECT desktopBounds = outputDesc.DesktopCoordinates;
+            if (desktopBounds.right <= desktopBounds.left ||
+                desktopBounds.bottom <= desktopBounds.top) {
+                continue;
+            }
+            foundAttachedOutput = true;
+
+            ComPtr<IDXGIOutput1> output1;
+            hr = output.As(&output1);
+            if (FAILED(hr)) {
+                lastError = hr;
+                continue;
+            }
+
+            ComPtr<ID3D11Device> device;
+            ComPtr<ID3D11DeviceContext> deviceContext;
+            D3D_FEATURE_LEVEL featureLevel{};
+            hr = D3D11CreateDevice(
+                adapter.Get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr,
+                0,
+                D3D11_SDK_VERSION,
+                &device,
+                &featureLevel,
+                &deviceContext
+            );
+            if (FAILED(hr)) {
+                lastError = hr;
+                continue;
+            }
+
+            ComPtr<IDXGIOutputDuplication> duplication;
+            hr = output1->DuplicateOutput(device.Get(), &duplication);
+            if (FAILED(hr)) {
+                lastError = hr;
+                continue;
+            }
+
+            DXGI_OUTDUPL_DESC duplicationDesc{};
+            duplication->GetDesc(&duplicationDesc);
+            if (duplicationDesc.ModeDesc.Width == 0 ||
+                duplicationDesc.ModeDesc.Height == 0) {
+                lastError = DXGI_ERROR_UNSUPPORTED;
+                continue;
+            }
+
+            m_Device = std::move(device);
+            m_DeviceContext = std::move(deviceContext);
+            m_DeskDupl = std::move(duplication);
+            m_Width = duplicationDesc.ModeDesc.Width;
+            m_Height = duplicationDesc.ModeDesc.Height;
+            m_DesktopBounds = desktopBounds;
+            return true;
+        }
+    }
+
+    if (!foundAttachedOutput) {
+        m_LastError = "No attached desktop output was found on any graphics adapter.";
+    } else {
+        m_LastError =
+            "Desktop duplication failed on every attached display. Last error: " +
+            HResultText(lastError) +
+            ". Check that the Windows desktop is active and the display driver supports DXGI Desktop Duplication.";
+    }
+    return false;
 }
 
 bool ScreenCapturer::GetDesktopBounds(RECT& outBounds) const {

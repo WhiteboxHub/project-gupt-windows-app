@@ -22,7 +22,7 @@ endif()
 add_subdirectory("${GUPT_COMMON_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/gupt-common")
 
 # Group core dependencies
-set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi comctl32 winhttp ole32 oleaut32 advapi32 bcrypt)
+set(WINDOWS_LIBS d3d11 dxgi ws2_32 user32 gdi32 msimg32 windowscodecs shlwapi comctl32 winhttp ole32 oleaut32 advapi32 bcrypt crypt32)
 
 # Include directories
 set(CORE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
@@ -69,7 +69,7 @@ add_library(GuptNativeNetworking STATIC
 )
 target_link_libraries(GuptNativeNetworking PUBLIC gupt::common ws2_32 bcrypt iphlpapi)
 target_include_directories(Gupt PRIVATE ${CORE_INCLUDES})
-target_link_libraries(Gupt PRIVATE GuptNativeNetworking gupt::common ${WINDOWS_LIBS} mfplat mfreadwrite mfuuid shell32)
+target_link_libraries(Gupt PRIVATE GuptNativeNetworking gupt::common ${WINDOWS_LIBS} mfplat mfreadwrite mfuuid shell32 gdiplus)
 set_property(TARGET Gupt PROPERTY FOLDER "Applications")
 
 # ════════════════════════════════════════════════════════

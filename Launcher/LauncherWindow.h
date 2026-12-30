@@ -9,6 +9,7 @@ struct LauncherSelection {
     std::string hostIp;
 };
 
+float GetLauncherScale(HDC hdc);
 LRESULT CALLBACK LauncherWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 HWND LauncherIpEditHandle();
 LauncherSelection GetLauncherSelection();

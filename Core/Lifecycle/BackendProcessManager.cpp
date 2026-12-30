@@ -285,7 +285,25 @@ bool BackendProcessManager::DiscoverBackendLaunchCommand(
     }
 
     std::string probe = dir;
-    for (int depth = 0; depth < 6; ++depth) {
+    for (int depth = 0; depth < 8; ++depth) {
+        // Current sibling repository layout: project-gupt-ai/.venv312.
+        // desktop.main --backend-only starts the FastAPI app without opening the UI.
+        std::string currentRepoDir = probe + "\\project-gupt-ai";
+        std::string currentRepoPy = currentRepoDir + "\\.venv312\\Scripts\\python.exe";
+        if (FileExistsA(currentRepoPy)) {
+            char formatted[1536];
+            snprintf(
+                formatted,
+                sizeof(formatted),
+                "\"%s\" -m desktop.main --backend-only --port %u",
+                currentRepoPy.c_str(),
+                static_cast<unsigned>(port)
+            );
+            outCmdLine = formatted;
+            outWorkDir = currentRepoDir;
+            return true;
+        }
+
         std::string candidateDir = probe + "\\ai-interview-assistant";
         std::string candidatePy = candidateDir + "\\.venv\\Scripts\\python.exe";
         if (FileExistsA(candidatePy)) {
@@ -336,7 +354,19 @@ bool BackendProcessManager::ProbeHealthLoopback(uint16_t port, uint32_t timeoutM
         return false;
     }
 
-    BOOL ok = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    char serviceToken[256] = {};
+    DWORD tokenLen = GetEnvironmentVariableA("GUPT_SERVICE_TOKEN", serviceToken, static_cast<DWORD>(sizeof(serviceToken)));
+    std::wstring requestHeaders;
+    if (tokenLen > 0 && tokenLen < sizeof(serviceToken)) {
+        requestHeaders = L"Authorization: Bearer " + Utf8ToWide(serviceToken) + L"\r\n";
+        SecureZeroMemory(serviceToken, sizeof(serviceToken));
+    }
+    BOOL ok = WinHttpSendRequest(
+        hRequest,
+        requestHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : requestHeaders.c_str(),
+        requestHeaders.empty() ? 0 : static_cast<DWORD>(-1L),
+        WINHTTP_NO_REQUEST_DATA, 0, 0, 0
+    );
     if (ok) ok = WinHttpReceiveResponse(hRequest, NULL);
 
     DWORD statusCode = 0;
