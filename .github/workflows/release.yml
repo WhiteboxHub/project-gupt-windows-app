@@ -1,0 +1,43 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout Common contracts
+        uses: actions/checkout@v4
+        with:
+          repository: WhiteboxHub/project-gupt-common
+          ref: mahi_dev_gupt
+          path: project-gupt-common
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DGUPT_COMMON_DIR="${{ github.workspace }}/project-gupt-common"
+
+      - name: Build Gupt.exe
+        run: cmake --build build --config Release --target Gupt --parallel
+
+      - name: Package executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path build/Release/Gupt.exe -DestinationPath dist/Gupt-windows-x64.zip -Force
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Gupt-windows-x64.zip
+          generate_release_notes: true
