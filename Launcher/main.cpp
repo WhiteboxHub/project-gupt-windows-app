@@ -49,7 +49,9 @@
 using namespace gupt;
 
 // ── Global State & Configurations ───────────────────────────────────────────
+
 static std::string g_SignalingHost = "gupt-signal-server-v2-560359652969.us-central1.run.app";
+
 static int g_SignalingPort = 443;
 static std::string g_CurrentSessionId = "";
 static std::string g_HostIp = "";
@@ -87,6 +89,13 @@ using gupt::core::network::IsHex;
 using gupt::core::network::JsonString;
 static gupt::core::network::TcpClient g_Client;
 static WsRelay g_Relay;
+
+static DWORD ComputeRelayBackoffMs(int attempt) {
+    int exp = (attempt > 1) ? (std::min)(attempt - 1, 5) : 0;
+    DWORD base = (std::min)(static_cast<DWORD>(1000u << exp), static_cast<DWORD>(30000u));
+    DWORD jitter = static_cast<DWORD>((static_cast<uint64_t>(base) * (((GetTickCount64() + static_cast<uint64_t>(attempt) * 997ull) % 26))) / 100);
+    return base + jitter;
+}
 
 static void PushOutbound(std::vector<uint8_t> f, bool isUrgent) {
     if (!g_SessionActive) return;
@@ -3082,11 +3091,13 @@ static void ToggleAiMicCapture(HWND hWnd) {
         g_AiMicRecording = false;
         g_AiMicStop = false;
 
+
         if (mono16k.size() < 3200) {
             result->ok = false;
             result->error = "Audio too short. Please record a longer question.";
             postResult();
             return;
+
         }
 
         // Build 16 kHz mono 16-bit WAV for the Common v1 batch-audio contract.
@@ -3871,6 +3882,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                         actualIp = session;
                     }
                 }
+                int relayReconnectAttempts = 0;
                 while(IsWindow(hWnd)) {
                     if(!actualIp.empty() && g_Client.Connect(actualIp, tcpPort)){
                         g_UsingRelay = false;
@@ -3885,6 +3897,7 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
 
                     if(relaySession && g_Relay.Open(g_SignalingHost, g_SignalingPort, "client", session, "", g_SignalingPort==443)){
+                        relayReconnectAttempts = 0;
                         g_UsingRelay = true; 
                         auto req = MakeConnectRequest();
                         g_Relay.Send(req.data(), (uint32_t)req.size());
@@ -3913,8 +3926,30 @@ LRESULT CALLBACK ClientWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                             { std::lock_guard<std::mutex> lock(g_FrameMutex); g_LatestFrame.clear(); g_FrameW = g_FrameH = 0; }
                             g_FrameDirty = true;
                             g_Relay.Close();
-                        } else { PostWindowTitle(hWnd, "Gupt - Handshake failed, retrying..."); g_Relay.Close(); Sleep(2000); }
-                    } else { PostWindowTitle(hWnd, "Gupt - Connection failed, retrying..."); Sleep(2000); }
+                            if (g_Relay.permanentFailure.load()) {
+                                PostWindowTitle(hWnd, "Gupt - Session expired or invalid");
+                                break;
+                            }
+                        } else {
+                            g_Relay.Close();
+                            if (g_Relay.permanentFailure.load()) {
+                                PostWindowTitle(hWnd, "Gupt - Session expired or invalid");
+                                break;
+                            }
+                            relayReconnectAttempts += 1;
+                            PostWindowTitle(hWnd, "Gupt - Handshake failed, retrying...");
+                            Sleep(ComputeRelayBackoffMs(relayReconnectAttempts));
+                        }
+                    } else {
+                        if (relaySession && g_Relay.permanentFailure.load()) {
+                            g_Relay.Close();
+                            PostWindowTitle(hWnd, "Gupt - Session expired or invalid");
+                            break;
+                        }
+                        relayReconnectAttempts += 1;
+                        PostWindowTitle(hWnd, "Gupt - Connection failed, retrying...");
+                        Sleep(ComputeRelayBackoffMs(relayReconnectAttempts));
+                    }
                 }
             }).detach();
         } break;
